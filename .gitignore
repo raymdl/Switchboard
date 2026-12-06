@@ -2,3 +2,4 @@ app/config.ini
 app/Switchboard.log
 app/battery-history.csv
 app/icon/preview.png
+app/keyboard-profiles.txt

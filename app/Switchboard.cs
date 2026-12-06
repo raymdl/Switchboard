@@ -186,9 +186,271 @@ class Link
     public void Close() { Dead = true; try { fs.Dispose(); } catch { } }
 }
 
+// SteelSeries Sonar's mixer, through the web interface that SteelSeries GG serves on this computer while it runs (its window need not
+// be open). GG's address is in a file it writes when it starts; Sonar's own, which changes with every start, is asked from GG.
+// Not for the interface thread: a call waits up to a second or two.
+class Sonar
+{
+    public static readonly string[] Keys = { "master", "game", "chatRender", "chatCapture", "media", "aux" };
+    public static readonly string[] Names = { "Master", "Game", "Chat", "Mic", "Media", "Aux", "Volume" };   // the last is not Sonar's: Windows' own volume, level 6 wherever levels are numbered
+    string root;   // "http://127.0.0.1:port", null until found
+
+    static string Http(string method, string url)
+    {
+        var rq = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+        rq.Method = method; rq.Timeout = 1500; rq.ReadWriteTimeout = 1500; rq.Proxy = null;
+        if (method != "GET") rq.ContentLength = 0;
+        if (url.StartsWith("https://127.0.0.1:")) rq.ServerCertificateValidationCallback = delegate { return true; };   // GG signs its own certificate
+        using (var rs = rq.GetResponse()) using (var rd = new StreamReader(rs.GetResponseStream())) return rd.ReadToEnd();
+    }
+
+    bool Find()
+    {
+        root = null;
+        try
+        {
+            string props = File.ReadAllText(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), @"SteelSeries\GG\coreProps.json"));
+            var m = System.Text.RegularExpressions.Regex.Match(props, "\"ggEncryptedAddress\"\\s*:\\s*\"(127\\.0\\.0\\.1:\\d+)\"");
+            if (!m.Success) return false;
+            string apps = Http("GET", "https://" + m.Groups[1].Value + "/subApps");
+            m = System.Text.RegularExpressions.Regex.Match(apps, "\"sonar\"\\s*:\\s*\\{.*?\"webServerAddress\"\\s*:\\s*\"(http://(?:127\\.0\\.0\\.1|localhost):\\d+)\"", System.Text.RegularExpressions.RegexOptions.Singleline);
+            if (m.Success) root = m.Groups[1].Value;
+        }
+        catch { }
+        return root != null;
+    }
+
+    // Asks Sonar, looking its address up again once if the one in hand no longer answers (GG was restarted). Null when it cannot be reached.
+    string Call(string method, string path)
+    {
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            if (root == null && !Find()) return null;
+            try { return Http(method, root + path); } catch { root = null; }
+        }
+        return null;
+    }
+
+    // Each channel's level in percent (-1 = not given) and whether it is muted. False when Sonar cannot be reached.
+    public bool Read(int[] pct, bool[] muted)
+    {
+        string json = Call("GET", "/volumeSettings/classic");
+        if (json == null) return false;
+        for (int i = 0; i < Keys.Length; i++)
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(json, "\"" + (i == 0 ? "masters" : Keys[i]) + "\"\\s*:\\s*\\{.*?\"classic\"\\s*:\\s*\\{\\s*\"volume\"\\s*:\\s*([-0-9.eE]+)\\s*,\\s*\"muted\"\\s*:\\s*(true|false)", System.Text.RegularExpressions.RegexOptions.Singleline);
+            double v;
+            pct[i] = m.Success && double.TryParse(m.Groups[1].Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out v) ? (int)Math.Round(v * 100) : -1;
+            muted[i] = m.Success && m.Groups[2].Value == "true";
+        }
+        return true;
+    }
+
+    public void SetVolume(int ch, int pct) { Call("PUT", "/volumeSettings/classic/" + Keys[ch] + "/Volume/" + (pct / 100.0).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)); }
+    public void SetMuted(int ch, bool muted) { Call("PUT", "/volumeSettings/classic/" + Keys[ch] + "/Mute/" + (muted ? "true" : "false")); }
+}
+
+// Windows' sound output: the devices there are, which of them is the default one, and that one's volume.
+static class AudioOut
+{
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class Enumerator { }
+    [ComImport, Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9")] class PolicyConfig { }
+    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IEnumerator
+    {
+        [PreserveSig] int EnumAudioEndpoints(int flow, int states, out IDevices list);
+        [PreserveSig] int GetDefaultAudioEndpoint(int flow, int role, out IDevice dev);
+        [PreserveSig] int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id, out IDevice dev);
+        [PreserveSig] int RegisterEndpointNotificationCallback(IClient client);
+        [PreserveSig] int UnregisterEndpointNotificationCallback(IClient client);
+    }
+    // What Windows calls when devices come, go or change, and when the default one changes.
+    [ComImport, Guid("7991EEC9-7E89-4D85-8390-6C703CEC60C0"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IClient
+    {
+        [PreserveSig] int OnDeviceStateChanged([MarshalAs(UnmanagedType.LPWStr)] string id, int state);
+        [PreserveSig] int OnDeviceAdded([MarshalAs(UnmanagedType.LPWStr)] string id);
+        [PreserveSig] int OnDeviceRemoved([MarshalAs(UnmanagedType.LPWStr)] string id);
+        [PreserveSig] int OnDefaultDeviceChanged(int flow, int role, [MarshalAs(UnmanagedType.LPWStr)] string id);
+        [PreserveSig] int OnPropertyValueChanged([MarshalAs(UnmanagedType.LPWStr)] string id, PropKey key);
+    }
+    // And when a device's volume or mute changes.
+    [ComImport, Guid("657804FA-D6AD-4496-8A60-352752AF4F89"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IVolumeCallback { [PreserveSig] int OnNotify(IntPtr data); }
+    [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDevices { [PreserveSig] int GetCount(out int n); [PreserveSig] int Item(int i, out IDevice dev); }
+    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDevice
+    {
+        [PreserveSig] int Activate(ref Guid iid, int ctx, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o);
+        [PreserveSig] int OpenPropertyStore(int access, out IStore store);
+        [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+    }
+    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IStore { [PreserveSig] int GetCount(out int n); [PreserveSig] int GetAt(int i, out PropKey k); [PreserveSig] int GetValue(ref PropKey k, out PropVariant v); }
+    [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IVolume
+    {
+        [PreserveSig] int RegisterControlChangeNotify(IVolumeCallback n);
+        [PreserveSig] int UnregisterControlChangeNotify(IVolumeCallback n);
+        [PreserveSig] int GetChannelCount(out int n);
+        [PreserveSig] int SetMasterVolumeLevel(float db, ref Guid ctx);
+        [PreserveSig] int SetMasterVolumeLevelScalar(float v, ref Guid ctx);
+        [PreserveSig] int GetMasterVolumeLevel(out float db);
+        [PreserveSig] int GetMasterVolumeLevelScalar(out float v);
+        [PreserveSig] int SetChannelVolumeLevel(int ch, float db, ref Guid ctx);
+        [PreserveSig] int SetChannelVolumeLevelScalar(int ch, float v, ref Guid ctx);
+        [PreserveSig] int GetChannelVolumeLevel(int ch, out float db);
+        [PreserveSig] int GetChannelVolumeLevelScalar(int ch, out float v);
+        [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool muted, ref Guid ctx);
+        [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool muted);
+    }
+    // The interface Windows' own sound settings use to change the default device. The ten methods before the one wanted are never called.
+    [ComImport, Guid("F8679F50-850A-41CF-9C72-430F290290C8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPolicy
+    {
+        [PreserveSig] int M0(); [PreserveSig] int M1(); [PreserveSig] int M2(); [PreserveSig] int M3(); [PreserveSig] int M4();
+        [PreserveSig] int M5(); [PreserveSig] int M6(); [PreserveSig] int M7(); [PreserveSig] int M8(); [PreserveSig] int M9();
+        [PreserveSig] int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string id, int role);
+    }
+    [StructLayout(LayoutKind.Sequential)] struct PropKey { public Guid Id; public int Pid; }
+    [StructLayout(LayoutKind.Sequential)] struct PropVariant { public ushort Vt, R1, R2, R3; public IntPtr P, P2; }
+    [DllImport("ole32.dll")] static extern int PropVariantClear(ref PropVariant v);
+
+    static void Free(params object[] them) { foreach (object o in them) if (o != null) try { Marshal.ReleaseComObject(o); } catch { } }
+
+    // A device's name as Windows lists it, such as "Speakers (Realtek(R) Audio)".
+    static string Name(IDevice dev)
+    {
+        IStore store = null;
+        try
+        {
+            if (dev.OpenPropertyStore(0, out store) != 0) return null;
+            var key = new PropKey(); key.Id = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"); key.Pid = 14;   // the friendly name
+            PropVariant v;
+            if (store.GetValue(ref key, out v) != 0) return null;
+            string name = v.Vt == 31 ? Marshal.PtrToStringUni(v.P) : null;
+            PropVariantClear(ref v);
+            return name;
+        }
+        finally { Free(store); }
+    }
+
+    // The default output device: its id and name. False when there is none or it cannot be read.
+    public static bool Default(out string id, out string name)
+    {
+        id = name = null; object en = null; IDevice dev = null;
+        try
+        {
+            en = new Enumerator();
+            if (((IEnumerator)en).GetDefaultAudioEndpoint(0, 1, out dev) != 0 || dev.GetId(out id) != 0) return false;
+            name = Name(dev);
+            return name != null;
+        }
+        catch { return false; }
+        finally { Free(dev, en); }
+    }
+
+    // The output devices that are plugged in and switched on: id and name.
+    public static List<KeyValuePair<string, string>> Devices()
+    {
+        var list = new List<KeyValuePair<string, string>>(); object en = null; IDevices all = null;
+        try
+        {
+            en = new Enumerator(); int n;
+            if (((IEnumerator)en).EnumAudioEndpoints(0, 1, out all) != 0 || all.GetCount(out n) != 0) return list;
+            for (int i = 0; i < n; i++)
+            {
+                IDevice dev = null;
+                try { string id, name; if (all.Item(i, out dev) == 0 && dev.GetId(out id) == 0 && (name = Name(dev)) != null) list.Add(new KeyValuePair<string, string>(id, name)); }
+                finally { Free(dev); }
+            }
+        }
+        catch { }
+        finally { Free(all, en); }
+        return list;
+    }
+
+    // Makes a device the default one for sound in general (not for calls, which Windows keeps apart).
+    public static bool SetDefault(string id)
+    {
+        object pc = null;
+        try { pc = new PolicyConfig(); var p = (IPolicy)pc; int a = p.SetDefaultEndpoint(id, 0), b = p.SetDefaultEndpoint(id, 1); return a == 0 && b == 0; }
+        catch { return false; }
+        finally { Free(pc); }
+    }
+
+    // Calls onChange (on a thread of Windows' own) when the output devices or the default one change (true), and when the default
+    // one's volume or mute does (false). After a change of device, HookVolume moves the volume watch to the new default one.
+    class Client : IClient, IVolumeCallback
+    {
+        public int OnDeviceStateChanged(string id, int state) { Tell(true); return 0; }
+        public int OnDeviceAdded(string id) { Tell(true); return 0; }
+        public int OnDeviceRemoved(string id) { Tell(true); return 0; }
+        public int OnDefaultDeviceChanged(int flow, int role, string id) { if (flow == 0) Tell(true); return 0; }
+        public int OnPropertyValueChanged(string id, PropKey key) { return 0; }
+        public int OnNotify(IntPtr data) { Tell(false); return 0; }
+    }
+    static Action<bool> changed; static Client client; static object watchEnum; static IVolume watched;
+    static void Tell(bool device) { Action<bool> c = changed; if (c != null) try { c(device); } catch { } }
+    public static bool Watch(Action<bool> onChange)
+    {
+        try
+        {
+            var c = new Client(); object en = new Enumerator();
+            if (((IEnumerator)en).RegisterEndpointNotificationCallback(c) != 0) return false;
+            changed = onChange; client = c; watchEnum = en;
+        }
+        catch { return false; }
+        HookVolume();
+        return true;
+    }
+    public static void HookVolume()
+    {
+        if (client == null) return;
+        try { if (watched != null) { watched.UnregisterControlChangeNotify(client); Marshal.ReleaseComObject(watched); } } catch { }
+        watched = null;
+        IDevice dev = null;
+        try
+        {
+            Guid iid = typeof(IVolume).GUID; object vol;
+            if (((IEnumerator)watchEnum).GetDefaultAudioEndpoint(0, 1, out dev) != 0 || dev.Activate(ref iid, 23, IntPtr.Zero, out vol) != 0) return;
+            watched = (IVolume)vol; watched.RegisterControlChangeNotify(client);
+        }
+        catch { }
+        finally { Free(dev); }
+    }
+
+    delegate bool Use(IVolume v);
+    static bool WithVolume(Use use)
+    {
+        object en = null, vol = null; IDevice dev = null;
+        try
+        {
+            en = new Enumerator(); Guid iid = typeof(IVolume).GUID;
+            if (((IEnumerator)en).GetDefaultAudioEndpoint(0, 1, out dev) != 0 || dev.Activate(ref iid, 23, IntPtr.Zero, out vol) != 0) return false;
+            return use((IVolume)vol);
+        }
+        catch { return false; }
+        finally { Free(vol, dev, en); }
+    }
+
+    // The default device's volume in percent and whether it is muted.
+    public static bool GetVolume(out int pct, out bool muted)
+    {
+        int p = -1; bool m = false;
+        bool ok = WithVolume(delegate(IVolume v) { float f; if (v.GetMasterVolumeLevelScalar(out f) != 0 || v.GetMute(out m) != 0) return false; p = (int)Math.Round(f * 100); return true; });
+        pct = ok ? p : -1; muted = ok && m;
+        return ok;
+    }
+    public static void SetVolume(int pct) { WithVolume(delegate(IVolume v) { Guid none = Guid.Empty; return v.SetMasterVolumeLevelScalar(Math.Max(0, Math.Min(100, pct)) / 100f, ref none) == 0; }); }
+    public static void SetMuted(bool muted) { WithVolume(delegate(IVolume v) { Guid none = Guid.Empty; return v.SetMute(muted, ref none) == 0; }); }
+}
+
 // A named set of settings switched together: keyboard HE profile 1-3 and mouse onboard slot 1-5 (0 = leave that device alone),
 // and the keyboard backlight: -1 = leave it alone, 0 = off, 1-100 = on at that brightness in percent.
-class Mode { public string Name; public int Kb, Mouse, Light = -1; }
+// Output: the output device to make Windows' default one, by its name in Windows; "" = leave it as it is.
+class Mode { public string Name; public int Kb, Mouse, Light = -1; public string Output = ""; }
 
 class Config
 {
@@ -200,12 +462,98 @@ class Config
     public int ChargedLevel = 100;                       // percent at which a charging device counts as charged
     public double ChargePulseSeconds = 3;               // 0 = a steady charging cap
     public int WinLockMask = 0;                          // bit n = lock the Windows key while keyboard profile n+1 is active
+    // The status widget: a small always-on-top pane. Shown or hidden from the tray panel; the rest is on the Settings page.
+    public bool Widget, WidgetMode = true, WidgetHideInGames;
+    public bool NoteGg = true, NoteGhub = true;          // say when SteelSeries GG is not running, and when Logitech G HUB is
+    public bool WidgetOnTop = true;                      // it stays above other windows
+    public bool WidgetLock, WidgetSnap = true;           // lock: it cannot be dragged; snap: a drag catches on screen and window edges
+    public string WidgetLayout = "card";                 // "card" (a row per device) or "rings" (a ring tile per device)
+    public int WidgetDevices = 7;                        // bit 0 keyboard, 1 mouse, 2 headset
+    public int WidgetDetails = 7;                        // bit 0 profile or slot, 1 state, 2 time left
+    public int WidgetOpacity = 100;                      // percent, 30-100
+    public int WidgetAudio = 141;                        // bit 0 the headset's ChatMix dial, then Sonar's channels: 1 master, 2 game, 3 chat, 4 mic, 5 media, 6 aux; bit 7 the output device, 8 Windows' volume
+    // The order of the widget's rows: devices (0 keyboard, 1 mouse, 2 headset) and audio (bits of WidgetAudio, the output device's apart,
+    // which is always in the heading). Whatever is switched on and not listed follows in the usual order.
+    public List<int> WidgetDeviceOrder = new List<int>(), WidgetAudioOrder = new List<int>();
+    // The audio to show while a given output device is in use, for the devices given a list of their own: the device's name in Windows,
+    // then which bits of WidgetAudio are on (the output device's bit apart) and their order. Every other device gets WidgetAudio.
+    public Dictionary<string, KeyValuePair<int, List<int>>> AudioBy = new Dictionary<string, KeyValuePair<int, List<int>>>(DeviceNames);
+    public int AudioMaskFor(string device) { KeyValuePair<int, List<int>> own; return device != null && AudioBy.TryGetValue(device, out own) ? own.Key : WidgetAudio; }
+    public List<int> AudioOrderFor(string device)
+    {
+        KeyValuePair<int, List<int>> own;
+        return device != null && AudioBy.TryGetValue(device, out own) ? Ordered(own.Value, own.Key, new int[] { 0, 8, 1, 2, 3, 4, 5, 6 }) : AudioOrder();
+    }
+    // "chatmix, game, chat" as the bits that are on and their order (the output device's bit is not part of the order).
+    public static int ParseAudio(string val, List<int> order)
+    {
+        int mask = 0;
+        foreach (string part in val.ToLowerInvariant().Split(',')) { int at = Array.IndexOf(WidgetAudioNames, part.Trim()); if (at >= 0) { mask |= 1 << at; if (at != 7 && !order.Contains(at)) order.Add(at); } }
+        return mask;
+    }
+    static List<int> Ordered(List<int> order, int mask, int[] usual)
+    {
+        var list = new List<int>();
+        foreach (int i in order) if ((mask >> i & 1) != 0 && !list.Contains(i)) list.Add(i);
+        foreach (int i in usual) if ((mask >> i & 1) != 0 && !list.Contains(i)) list.Add(i);
+        return list;
+    }
+    public List<int> DeviceOrder() { return Ordered(WidgetDeviceOrder, WidgetDevices, new int[] { 0, 1, 2 }); }
+    public List<int> AudioOrder() { return Ordered(WidgetAudioOrder, WidgetAudio, new int[] { 0, 8, 1, 2, 3, 4, 5, 6 }); }
+    // Whether any of Sonar's levels is shown for any output device: if so, it is worth saying when GG is not running.
+    public bool UsesSonar() { int all = WidgetAudio; foreach (KeyValuePair<int, List<int>> own in AudioBy.Values) all |= own.Key; return (all & 0x7E) != 0; }
+    public Config Copy() { return (Config)MemberwiseClone(); }   // shallow: for trying settings out, with its lists replaced, not changed
+    // The order to list output devices in (Windows' own order changes): their names in Windows. Devices not named come after, as Windows has them.
+    public List<string> OutputOrder = new List<string>();
+    public List<string> OutputHidden = new List<string>();   // output devices left out of the lists to choose from, by their names in Windows
+    public bool IsHidden(string device) { return OutputHidden.Exists(delegate(string h) { return SameOut(h, device); }); }
+    // An output device's name as it is written in the settings file, where ; and = separate things: those two are replaced. Names are
+    // compared in that form, so that a device whose name has one of them is still found by what was saved for it.
+    public static string CleanName(string name) { return name.Replace(";", ",").Replace("=", "-"); }
+    public static bool SameOut(string a, string b) { return string.Equals(CleanName(a), CleanName(b), StringComparison.OrdinalIgnoreCase); }
+    public class NameComparer : IEqualityComparer<string>
+    {
+        public bool Equals(string a, string b) { return SameOut(a, b); }
+        public int GetHashCode(string s) { return CleanName(s).ToUpperInvariant().GetHashCode(); }
+    }
+    public static readonly NameComparer DeviceNames = new NameComparer();
+    public void SortOutputs(List<KeyValuePair<string, string>> devices)   // id and name
+    {
+        var sorted = new List<KeyValuePair<string, string>>();
+        foreach (string name in OutputOrder) foreach (KeyValuePair<string, string> d in devices) if (SameOut(d.Value, name) && !sorted.Contains(d)) sorted.Add(d);
+        foreach (KeyValuePair<string, string> d in devices) if (!sorted.Contains(d)) sorted.Add(d);
+        devices.Clear(); devices.AddRange(sorted);
+    }
+    public List<KeyValuePair<string, string>> OutputNames = new List<KeyValuePair<string, string>>();   // an output device's name in Windows, and what to call it instead
+    public int WidgetX = int.MinValue, WidgetY;          // where it was last dragged to; MinValue = not placed yet
     public List<Mode> Modes = new List<Mode>();
     public string[] KbNames = new string[] { "Profile 1", "Profile 2", "Profile 3" };   // the keyboard's own profiles, as named in Keychron Launcher
     public List<int> LowBattery = new List<int>();
     public List<KeyValuePair<string, int>> Games = new List<KeyValuePair<string, int>>();   // program name, mode number (1 = first mode)
     // Games whose mode name matches no mode (a typo, or a mode renamed by hand). Kept and written back, so the line is not lost; they switch nothing.
     public List<KeyValuePair<string, string>> LostGames = new List<KeyValuePair<string, string>>();
+
+    public static readonly string[] WidgetDeviceNames = { "keyboard", "mouse", "headset" }, WidgetDetailNames = { "profile", "state", "time left" };
+    public static readonly string[] WidgetAudioNames = { "chatmix", "master", "game", "chat", "mic", "media", "aux", "output", "volume" };
+    public static int AudioBit(int level) { return level < 6 ? level + 1 : 8; }   // the bit of WidgetAudio for a level: Sonar's six, then Windows' volume
+    // A bit mask as the names it stands for, as written in the settings file.
+    // Whether two output device names are the same device's: a name in a mode's line has lost any comma or equals sign.
+    public static bool SameDevice(string a, string b)
+    {
+        return string.Equals(a.Replace(",", " ").Replace("=", " "), b.Replace(",", " ").Replace("=", " "), StringComparison.OrdinalIgnoreCase);
+    }
+    public static string ShortOutput(string name)
+    {
+        int cut = name.IndexOf(" (");
+        if (cut > 0) name = name.Substring(0, cut);
+        return name.StartsWith("SteelSeries Sonar - ") ? "Sonar " + name.Substring(20) : name;
+    }
+    public static string MaskText(int mask, string[] names)
+    {
+        var on = new List<string>();
+        for (int i = 0; i < names.Length; i++) if ((mask >> i & 1) != 0) on.Add(names[i]);
+        return string.Join(", ", on.ToArray());
+    }
 
     // By name, or by number (1 = the first mode listed). -1 if there is no such mode.
     public int ModeIndex(string s)
@@ -257,13 +605,48 @@ charge_pulse_seconds = 3
 # Also on the Settings page. Needs custom firmware v5 or later.
 win_lock =
 
+# The status widget: a small always-on-top pane with the mode and each device's battery. Show or hide it from the tray panel.
+widget = off
+# Its layout: card (a row per device) or rings (a ring per device).
+widget_layout = card
+# Show the mode line (on or off), and which devices, in the order to show them: keyboard, mouse, headset.
+widget_mode = on
+widget_devices = keyboard, mouse, headset
+# What follows each device: profile (keyboard profile or mouse slot), state (charging, asleep and so on), time left.
+widget_details = profile, state, time left
+# Audio shown beside the devices, in the order to show it: chatmix (the headset's ChatMix dial), output (Windows' default output device; click it to change it),
+# volume (Windows' volume), and SteelSeries Sonar's levels master, game, chat, mic, media, aux (those need SteelSeries GG running). Click a level in the widget, then turn the mouse wheel, to change it.
+widget_audio = chatmix, game, chat, output
+# Another choice of audio while a given output device is in use, by the device's name in Windows: name -> chatmix, game; name -> volume; ...
+# (none for nothing at all). Devices not named here get widget_audio.
+widget_audio_by_device =
+# What to call output devices, in place of their names in Windows: name in Windows -> name here; ... (no = sign in either)
+output_names =
+# The order to list output devices in, by their names in Windows: name; name; ...
+output_order =
+# Output devices to leave out of the widget's menu, by their names in Windows: name; name; ...
+output_hidden =
+# How solid it is, in percent (30-100), and whether it hides while a listed game is running (on or off).
+widget_opacity = 100
+widget_hide_in_games = off
+# Lock it where it is, so that it cannot be dragged (on or off), and catch on the edges of the screen and of other windows while dragging (on or off).
+widget_lock = off
+widget_snap = on
+# Keep it above other windows (on or off).
+widget_on_top = on
+
+# Reminders (on or off): say in the widget and the tray panel when SteelSeries GG is not running (Sonar's levels need it), and when
+# Logitech G HUB is running (the mouse does not switch slots while it is).
+note_gg = on
+note_ghub = on
+
 # Names of the keyboard's three profiles, as shown in the tray. Use the names from Keychron Launcher.
 name1 = Profile 1
 name2 = Profile 2
 name3 = Profile 3
 
 [modes]
-# One line per mode:  name = keyboard <profile 1-3>, mouse <onboard slot 1-5>, light <off, or brightness 20-100>
+# One line per mode:  name = keyboard <profile 1-3>, mouse <onboard slot 1-5>, light <off, or brightness 20-100>, output <output device's name in Windows>
 # A mode sets these together. Leave one out to leave it alone. The light needs custom firmware v6 or later.
 # The mouse slots are profiles stored on the mouse itself (set up in G HUB under Settings, Onboard Mode);
 # G HUB must not be running in software mode.
@@ -298,6 +681,7 @@ Gamepad = keyboard 3
             if (m.Kb > 0) parts.Add("keyboard " + m.Kb);
             if (m.Mouse > 0) parts.Add("mouse " + m.Mouse);
             if (m.Light >= 0) parts.Add(m.Light == 0 ? "light off" : "light " + m.Light);
+            if (m.Output.Length > 0) parts.Add("output " + m.Output.Replace(",", " ").Replace("=", " "));
             modeLines.Add(m.Name + " = " + string.Join(", ", parts.ToArray()));
         }
         SaveSection(path, "modes", modeLines);
@@ -376,10 +760,11 @@ Gamepad = keyboard 3
             if (section == 1)
             {
                 var m = new Mode(); m.Name = key;
-                foreach (string part in val.ToLowerInvariant().Split(','))
+                foreach (string part in val.Split(','))
                 {
-                    string t = part.Trim();
-                    if (t.StartsWith("keyboard") && int.TryParse(t.Substring(8).Trim(), out n) && n >= 1 && n <= 3) m.Kb = n;
+                    string t = part.Trim().ToLowerInvariant();
+                    if (t.StartsWith("output ")) m.Output = part.Trim().Substring(7).Trim();   // a name: kept as written
+                    else if (t.StartsWith("keyboard") && int.TryParse(t.Substring(8).Trim(), out n) && n >= 1 && n <= 3) m.Kb = n;
                     else if (t.StartsWith("mouse") && int.TryParse(t.Substring(5).Trim(), out n) && n >= 1 && n <= 5) m.Mouse = n;
                     else if (t.StartsWith("light") && t.Substring(5).Trim() == "off") m.Light = 0;
                     else if (t.StartsWith("light") && int.TryParse(t.Substring(5).Trim(), out n) && n >= 1 && n <= 100) m.Light = n;
@@ -404,6 +789,44 @@ Gamepad = keyboard 3
                     foreach (string part in val.Split(',')) if (int.TryParse(part.Trim(), out n) && n > 0 && n < 100) c.LowBattery.Add(n);
                     c.LowBattery.Sort(); c.LowBattery.Reverse();
                     break;
+                case "widget": c.Widget = val.ToLowerInvariant() == "on"; break;
+                case "widget_layout": c.WidgetLayout = val.ToLowerInvariant() == "rings" ? "rings" : "card"; break;
+                case "widget_mode": c.WidgetMode = val.ToLowerInvariant() != "off"; break;
+                case "widget_hide_in_games": c.WidgetHideInGames = val.ToLowerInvariant() == "on"; break;
+                case "note_gg": c.NoteGg = val.ToLowerInvariant() != "off"; break;
+                case "note_ghub": c.NoteGhub = val.ToLowerInvariant() != "off"; break;
+                case "widget_on_top": c.WidgetOnTop = val.ToLowerInvariant() != "off"; break;
+                case "widget_lock": c.WidgetLock = val.ToLowerInvariant() == "on"; break;
+                case "widget_snap": c.WidgetSnap = val.ToLowerInvariant() != "off"; break;
+                case "widget_opacity": if (int.TryParse(val, out n)) c.WidgetOpacity = Math.Max(30, Math.Min(100, n)); break;
+                case "widget_devices":
+                    c.WidgetDevices = 0; c.WidgetDeviceOrder.Clear();
+                    foreach (string part in val.ToLowerInvariant().Split(',')) { int at = Array.IndexOf(WidgetDeviceNames, part.Trim()); if (at >= 0) { c.WidgetDevices |= 1 << at; c.WidgetDeviceOrder.Add(at); } }
+                    break;
+                case "widget_details":
+                    c.WidgetDetails = 0;
+                    foreach (string part in val.ToLowerInvariant().Split(',')) { int at = Array.IndexOf(WidgetDetailNames, part.Trim()); if (at >= 0) c.WidgetDetails |= 1 << at; }
+                    break;
+                case "widget_audio":
+                    c.WidgetAudio = 0; c.WidgetAudioOrder.Clear();
+                    foreach (string part in val.ToLowerInvariant().Split(',')) { int at = Array.IndexOf(WidgetAudioNames, part.Trim()); if (at >= 0) { c.WidgetAudio |= 1 << at; if (at != 7) c.WidgetAudioOrder.Add(at); } }
+                    break;
+                case "widget_audio_by_device":
+                    c.AudioBy.Clear();
+                    foreach (string part in val.Split(';'))
+                    {
+                        int arrow = part.LastIndexOf("->"); if (arrow <= 0 || part.Substring(0, arrow).Trim().Length == 0) continue;
+                        var order = new List<int>(); int mask = ParseAudio(part.Substring(arrow + 2), order) & ~128;
+                        c.AudioBy[part.Substring(0, arrow).Trim()] = new KeyValuePair<int, List<int>>(mask, order);
+                    }
+                    break;
+                case "output_order": c.OutputOrder.Clear(); foreach (string part in val.Split(';')) if (part.Trim().Length > 0) c.OutputOrder.Add(part.Trim()); break;
+                case "output_hidden": c.OutputHidden.Clear(); foreach (string part in val.Split(';')) if (part.Trim().Length > 0) c.OutputHidden.Add(part.Trim()); break;
+                case "output_names":
+                    c.OutputNames.Clear();
+                    foreach (string part in val.Split(';')) { int cut = part.LastIndexOf("->"); if (cut > 0 && part.Substring(0, cut).Trim().Length > 0 && part.Substring(cut + 2).Trim().Length > 0) c.OutputNames.Add(new KeyValuePair<string, string>(part.Substring(0, cut).Trim(), part.Substring(cut + 2).Trim())); }
+                    break;
+                case "widget_pos": { string[] xy = val.Split(','); int y; if (xy.Length == 2 && int.TryParse(xy[0].Trim(), out n) && int.TryParse(xy[1].Trim(), out y)) { c.WidgetX = n; c.WidgetY = y; } break; }
                 case "name1": if (val.Length > 0) c.KbNames[0] = val; break;
                 case "name2": if (val.Length > 0) c.KbNames[1] = val; break;
                 case "name3": if (val.Length > 0) c.KbNames[2] = val; break;
@@ -749,6 +1172,19 @@ class Hub : Form
     // B0 <?> <battery percent> <state: 0 = headset off (battery is then the last known), 1 = charging, 3 = on>. SteelSeries GG polls the same way, and we see its replies too.
     const string HeadsetId = "vid_1038&pid_227e";
     List<Link> headsets = new List<Link>();
+    List<Link> hsEvents = new List<Link>();   // the dongle's other interface, on which it says of its own accord when the ChatMix dial is turned
+    // The headset's ChatMix dial and Sonar's mixer levels, for the widget and the tray panel; only asked for while one of them shows them.
+    Sonar sonar = new Sonar();
+    System.Windows.Forms.Timer audioTick = new System.Windows.Forms.Timer();
+    int mixGame = -1, mixChat = -1, audioTicks;   // the dial: game and chat level, each 0-100 and both 100 at its centre
+    int[] snPct = { -1, -1, -1, -1, -1, -1 }, snWant = { -1, -1, -1, -1, -1, -1 }, snMuteWant = { -1, -1, -1, -1, -1, -1 };   // in Sonar.Keys order
+    bool[] snMuted = new bool[6];
+    bool snBusy, snFailed, snAgain;
+    bool ghubOn;   // Logitech G HUB is running
+    string outputWant = "";   // the output device the mode in effect asked for and that was not there: switched to when it appears
+    bool ggDown;   // SteelSeries GG is not running
+    string outName = "", outId = "";   // Windows' default output device, by its name there
+    int winVol = -1; bool winMuted;    // and its volume
     int hsBattery = -1, hsState = -1, hsWarn = 101; DateTime lastHs = DateTime.MinValue, lastHsPoll = DateTime.MinValue;
     DateTime lastHsOn = DateTime.MinValue;   // the last report that had the headset switched on
 
@@ -775,6 +1211,13 @@ class Hub : Form
 
         rescan.Interval = 1500; rescan.Tick += delegate { rescan.Stop(); ScanLinks(); };
         tick.Interval = ScanSeconds * 1000; tick.Tick += delegate { Tick(); };
+        audioTick.Interval = 1000; audioTick.Tick += delegate { AudioTick(); }; audioTick.Start();
+        LoadKbDetail();
+        // Windows says so the moment the output device or its volume changes (on a thread of its own): read them again at once.
+        AudioOut.Watch(delegate(bool device)
+        {
+            try { BeginInvoke((MethodInvoker)delegate { if (device) { AudioOut.HookVolume(); if (outputWant.Length > 0) SetOutputByName(outputWant); } audioTicks = 99; AudioTick(); }); } catch { }
+        });
         ScanLinks();
         Tick();
         tick.Start();
@@ -827,6 +1270,7 @@ class Hub : Form
         Log("mode " + md.Name + " (" + why + ")");
         mouseWant = md.Mouse; mouseTries = 0; ApplyMouse();
         SetLight(md.Light);   // before the profile change, whose indicator would hold the light change up
+        outputWant = md.Output; if (outputWant.Length > 0) SetOutputByName(outputWant);
         desired = md.Kb - 1;
         if (desired >= 0) { pendingApply = true; retries = 3; Apply(); }
         else { pendingApply = false; NoteMode(why); }
@@ -845,13 +1289,17 @@ class Hub : Form
         links.RemoveAll(delegate(Link l) { if (l.Dead) { l.Close(); return true; } return false; });
         mice.RemoveAll(delegate(Link l) { if (l.Dead) { l.Close(); return true; } return false; });
         headsets.RemoveAll(delegate(Link l) { if (l.Dead) { l.Close(); return true; } return false; });
+        hsEvents.RemoveAll(delegate(Link l) { if (l.Dead) { l.Close(); return true; } return false; });
         foreach (string path in Native.HidPaths())
         {
             if (path.IndexOf(HeadsetId, StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 if (headsets.Exists(delegate(Link l) { return string.Equals(l.Path, path, StringComparison.OrdinalIgnoreCase); })) continue;
+                if (hsEvents.Exists(delegate(Link l) { return string.Equals(l.Path, path, StringComparison.OrdinalIgnoreCase); })) continue;
                 Link hs = Link.TryOpen(path, delegate(Link l, byte[] p) { try { BeginInvoke(new Action<Link, byte[]>(OnHeadsetPacket), l, p); } catch { } }, false, 0xFFC0, 0x01);
-                if (hs != null) { headsets.Add(hs); Log("opened headset link " + path); lastHsPoll = DateTime.Now; hs.Send(0xB0); }
+                if (hs != null) { headsets.Add(hs); Log("opened headset link " + path); lastHsPoll = DateTime.Now; hs.Send(0xB0); continue; }
+                Link ev = Link.TryOpen(path, delegate(Link l, byte[] p) { try { BeginInvoke(new Action<Link, byte[]>(OnHeadsetEvent), l, p); } catch { } }, false, 0xFF00, 0x01);
+                if (ev != null) { hsEvents.Add(ev); Log("opened headset event link " + path); }
                 continue;
             }
             if (path.IndexOf("vid_046d", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -1059,12 +1507,32 @@ class Hub : Form
         UpdateTray();
     }
 
+    // Whether the widget or the tray panel is on screen: only then is a change in the audio worth drawing.
+    bool AudioOnScreen() { return (cfg.Widget && widget != null && !widget.IsDisposed && widget.Visible) || (flyout != null && !flyout.IsDisposed && flyout.Visible); }
+
+    // The dongle's own word that the ChatMix dial was turned: 45 <game> <chat>, each 0-100 (seen 2026-12-05, every step of the dial,
+    // with nothing asked). So the dial needs no polling.
+    void OnHeadsetEvent(Link l, byte[] p)
+    {
+        if (p.Length < 3 || p[0] != 0x45 || p[1] > 100 || p[2] > 100) return;
+        if (p[1] == mixGame && p[2] == mixChat) return;
+        mixGame = p[1]; mixChat = p[2];
+        if (AudioOnScreen()) UpdateTray();
+    }
+
     void OnHeadsetPacket(Link l, byte[] p)
     {
         if (p.Length < 4 || p[0] != 0xB0) return;
         lastHs = DateTime.Now;
         if (p[3] != 0) lastHsOn = DateTime.Now;   // state 0 is the dongle answering for a headset that is off
-        if (p[2] == hsBattery && p[3] == hsState) return;   // GG's polling repeats the same report every few seconds
+        int mg = p.Length >= 6 && p[3] != 0 && p[4] <= 100 && p[5] <= 100 ? p[4] : -1, mc = mg >= 0 ? p[5] : -1;
+        bool mixMoved = mg != mixGame || mc != mixChat;
+        mixGame = mg; mixChat = mc;
+        if (p[2] == hsBattery && p[3] == hsState)   // GG's polling repeats the same report every few seconds
+        {
+            if (mixMoved && AudioOnScreen()) UpdateTray();
+            return;
+        }
         Log("headset " + BitConverter.ToString(p, 0, 6));
         hsBattery = p[2]; hsState = p[3];
         CheckChargeLevel(2, "Headset", hsState == 1, hsState == 1, hsBattery);   // the headset has no "charged" state of its own that we know of
@@ -1105,13 +1573,19 @@ class Hub : Form
     void Tick()
     {
         CheckProbes();
+        HashSet<string> running = Native.RunningExeNames();
+        // Logitech G HUB, while it runs, takes the mouse over and the onboard slots no longer switch: say so until it is closed.
+        bool ghub = running.Contains("lghub_agent.exe") || running.Contains("lghub.exe");
+        // And SteelSeries GG the other way round: Sonar's levels and devices are only there while it runs.
+        bool gg = running.Contains("SteelSeriesGG.exe") || running.Contains("SteelSeriesSonar.exe");
+        if (gg == ggDown) { ggDown = !gg; UpdateTray(); }
+        if (ghub != ghubOn) { ghubOn = ghub; Log("G HUB " + (ghub ? "is running" : "closed")); UpdateTray(); }
         if (paused) { pendingApply = false; started = true; ApplyMouse(); KeepAlive(); UpdateTray(); return; }
 
         // Which listed game, if any, is running?
         int want = cfg.DefaultMode; string why = "";
         if (cfg.Games.Count > 0)
         {
-            HashSet<string> running = Native.RunningExeNames();
             foreach (KeyValuePair<string, int> g in cfg.Games)
                 if (running.Contains(g.Key)) { want = g.Value - 1; why = g.Key; break; }
         }
@@ -1166,7 +1640,7 @@ class Hub : Form
             foreach (Link l in headsets) l.Send(0xB0);
         }
 
-        if (links.Exists(delegate(Link l) { return l.Dead; }) || mice.Exists(delegate(Link l) { return l.Dead; }) || headsets.Exists(delegate(Link l) { return l.Dead; }) || (links.Count == 0 && ++ticksSinceScan >= 10)) ScanLinks();
+        if (hsEvents.Exists(delegate(Link l) { return l.Dead; }) || links.Exists(delegate(Link l) { return l.Dead; }) || mice.Exists(delegate(Link l) { return l.Dead; }) || headsets.Exists(delegate(Link l) { return l.Dead; }) || (links.Count == 0 && ++ticksSinceScan >= 10)) ScanLinks();
     }
 
     void Apply()
@@ -1219,7 +1693,7 @@ class Hub : Form
             chargeState = p[9]; millivolts = p[10] | (p[11] << 8); kbLockMask = p[12];
             if (fwVersion >= 3 && p.Length >= 22)
             {
-                if (fwVersion >= 4) { kbActuation = p[13]; kbRapidKeys = p[14]; if (kbProfile >= 0 && kbProfile < 3) kbDetail[kbProfile] = TravelText(); } fwBuild = p[17]; rawMillivolts = p[18] | (p[19] << 8);
+                if (fwVersion >= 4) { kbActuation = p[13]; kbRapidKeys = p[14]; if (kbProfile >= 0 && kbProfile < 3) { string seen = TravelText(); if (seen.Length > 0 && seen != kbDetail[kbProfile]) { kbDetail[kbProfile] = seen; SaveKbDetail(); } } } fwBuild = p[17]; rawMillivolts = p[18] | (p[19] << 8);
                 Log("raw " + rawMillivolts + " mV, corrected " + millivolts + " mV");
                 // Names only change in Keychron Launcher, so they are asked for once and again at each profile change. Not on a timer:
                 // every packet the keyboard receives restarts its sleep countdown.
@@ -1356,9 +1830,10 @@ class Hub : Form
         SetTrayText(text);
         iRing = ring; iMouseSeen = mouseSeen; iMouseStale = mouseStale; iHsOff = hsOff; iStale = stale;
         DrawIcon();
-        if ((window != null && !window.IsDisposed) || (flyout != null && !flyout.IsDisposed))   // the open window and tray panel follow the tray icon
+        if ((window != null && !window.IsDisposed) || (flyout != null && !flyout.IsDisposed) || cfg.Widget || (widget != null && widget.Visible))   // the open window, tray panel and widget follow the tray icon
         {
             HubStatus now = BuildStatus();
+            SyncWidget(now);
             if (window != null && !window.IsDisposed) window.SetStatus(now);
             if (flyout != null && !flyout.IsDisposed) flyout.SetStatus(now);
         }
@@ -1547,6 +2022,175 @@ class Hub : Form
         flyout.Activate();
     }
 
+    // The status widget: shown while it is switched on, except (if set so) while a listed game holds the mode.
+    StatusWidget widget;
+    void SyncWidget(HubStatus now)
+    {
+        bool want = cfg.Widget && !(cfg.WidgetHideInGames && now.Game.Length > 0);
+        if (!want) { if (widget != null && !widget.IsDisposed) widget.Hide(); return; }
+        if (widget == null || widget.IsDisposed) widget = new StatusWidget(MakeActions());
+        widget.Apply(cfg, now);
+        if (!widget.Visible) widget.Show();
+    }
+
+    void ToggleWidget()
+    {
+        Config.SaveSetting(configPath, "widget", cfg.Widget ? "off" : "on");
+        cfg.Widget = !cfg.Widget;
+        UpdateTray();
+    }
+
+    // Once a second while the widget or the tray panel shows audio: every third second Sonar's levels and Windows' volume are read - or
+    // every fifth while Sonar does not answer (GG is not running). The ChatMix dial is not asked after: the dongle says when it is turned,
+    // and the status asked for every twenty seconds carries it too.
+    void AudioTick()
+    {
+        bool onWidget = cfg.Widget && widget != null && !widget.IsDisposed && widget.Visible, onPanel = flyout != null && !flyout.IsDisposed && flyout.Visible;
+        int wanted = cfg.WidgetAudio; foreach (KeyValuePair<int, List<int>> own in cfg.AudioBy.Values) wanted |= own.Key;
+        if (cfg.AudioBy.Count > 0) wanted |= 128;
+        if ((!onWidget && !onPanel) || wanted == 0) { audioTicks = 99; return; }   // 99: Sonar is asked the moment one of them shows
+        if ((wanted & ~1) != 0 && ++audioTicks >= (snFailed ? 5 : 3)) { audioTicks = 0; SonarKick(true); }
+    }
+
+    // Sends Sonar what is waiting to be set, then reads its levels, away from the interface thread and one such job at a time.
+    void SonarKick(bool read)
+    {
+        if (snBusy) { snAgain |= read; return; }   // whatever is waiting goes out when the job in hand is done, and a reading asked for meanwhile follows it
+        int[] vol = (int[])snWant.Clone(), mute = (int[])snMuteWant.Clone();
+        for (int i = 0; i < 6; i++) snWant[i] = snMuteWant[i] = -1;
+        snBusy = true;
+        bool wantOut = (cfg.WidgetAudio & 128) != 0 || cfg.AudioBy.Count > 0, wantVol = (cfg.WidgetAudio & 256) != 0;
+        foreach (KeyValuePair<int, List<int>> own in cfg.AudioBy.Values) if ((own.Key & 256) != 0) wantVol = true;
+        // Sonar is asked only while the output device in use shows any of its levels (or one is being set): no need otherwise.
+        bool askSonar = outName.Length == 0 || (cfg.AudioMaskFor(outName) & 0x7E) != 0;
+        for (int i = 0; i < 6; i++) if (vol[i] >= 0 || mute[i] >= 0) askSonar = true;
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            int[] pct = new int[6]; bool[] muted = new bool[6]; bool ok = false; string dev = "", devId = ""; int wv = -1; bool wm = false;
+            try
+            {
+                for (int i = 0; i < 6; i++)
+                {
+                    if (vol[i] >= 0) sonar.SetVolume(i, vol[i]);
+                    if (mute[i] >= 0) sonar.SetMuted(i, mute[i] == 1);
+                }
+                if (askSonar) ok = sonar.Read(pct, muted);
+                if (wantOut && !AudioOut.Default(out devId, out dev)) dev = devId = "";
+                if (wantVol) AudioOut.GetVolume(out wv, out wm);
+            }
+            catch { }
+            try { BeginInvoke((MethodInvoker)delegate { SonarDone(askSonar, ok, pct, muted, dev ?? "", devId ?? "", wv, wm); }); } catch { snBusy = false; }
+        });
+    }
+
+    void SonarDone(bool asked, bool ok, int[] pct, bool[] muted, string dev, string devId, int wv, bool wm)
+    {
+        snBusy = false;
+        bool winChanged = dev != outName || wv != winVol || wm != winMuted;   // Windows' side is its own: no change to Sonar holds it back
+        if (dev != outName) snAgain = true;   // another device: what to ask Sonar depends on it, so read once more
+        outName = dev; outId = devId; winVol = wv; winMuted = wm;
+        for (int i = 0; i < 6; i++) if (snWant[i] >= 0 || snMuteWant[i] >= 0) { if (winChanged) UpdateTray(); SonarKick(false); return; }   // changed meanwhile: this reading is already old
+        bool changed = winChanged;
+        if (asked)
+        {
+            if (snFailed == ok) changed = true;
+            snFailed = !ok;
+            for (int i = 0; i < 6; i++)
+            {
+                int v = ok ? pct[i] : -1; bool m = ok && muted[i];
+                if (v != snPct[i] || m != snMuted[i]) changed = true;
+                snPct[i] = v; snMuted[i] = m;
+            }
+        }
+        if (changed) UpdateTray();
+        if (snAgain) { snAgain = false; SonarKick(true); }
+    }
+
+    // From the widget or the tray panel: shown at once, then sent to Sonar.
+    void SetVolume(int ch, int pct)
+    {
+        if (ch == 6 && winVol >= 0)
+        {
+            winVol = Math.Max(0, Math.Min(100, pct)); AudioOut.SetVolume(winVol);
+            if (winMuted != (winVol == 0)) { winMuted = winVol == 0; AudioOut.SetMuted(winMuted); }   // as Windows' own slider does: muted at nothing, unmuted above it
+            UpdateTray(); return;
+        }
+        if (ch < 0 || ch >= 6 || snPct[ch] < 0) return;
+        snPct[ch] = snWant[ch] = Math.Max(0, Math.Min(100, pct));
+        if (snMuted[ch] != (snPct[ch] == 0)) { snMuted[ch] = snPct[ch] == 0; snMuteWant[ch] = snMuted[ch] ? 1 : 0; }
+        UpdateTray(); SonarKick(false);
+    }
+    void ToggleMute(int ch)
+    {
+        if (ch == 6 && winVol >= 0) { winMuted = !winMuted; AudioOut.SetMuted(winMuted); UpdateTray(); return; }
+        if (ch < 0 || ch >= 6 || snPct[ch] < 0) return;
+        snMuted[ch] = !snMuted[ch]; snMuteWant[ch] = snMuted[ch] ? 1 : 0;
+        UpdateTray(); SonarKick(false);
+    }
+
+    // What to call an output device: the name set for it, or else its name in Windows cut short - "Speakers (Realtek(R) Audio)" is
+    // "Speakers", and Sonar's "SteelSeries Sonar - Gaming (...)" is "Sonar Gaming".
+    string OutLabel(string name)
+    {
+        foreach (KeyValuePair<string, string> n in cfg.OutputNames) if (Config.SameOut(n.Key, name)) return n.Value;
+        return Config.ShortOutput(name);
+    }
+
+    // The output devices, for the widget's menu: id, what to call it, and whether it is the one in use.
+    List<Tuple<string, string, bool>> OutputDevices()
+    {
+        var list = new List<Tuple<string, string, bool>>();
+        string id, name; if (!AudioOut.Default(out id, out name)) id = "";
+        var devices = AudioOut.Devices(); cfg.SortOutputs(devices);
+        foreach (KeyValuePair<string, string> d in devices) if (d.Key == id || !cfg.IsHidden(d.Value)) list.Add(Tuple.Create(d.Key, OutLabel(d.Value), d.Key == id));   // a hidden device only while it is the one in use
+        return list;
+    }
+    // What each keyboard profile was set to when it was last active, kept in a file beside the settings: the keyboard only tells of the
+    // profile in use, and this way the others are still known after a restart.
+    string KbDetailPath { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "keyboard-profiles.txt"); } }
+    void LoadKbDetail()
+    {
+        try { string[] lines = File.ReadAllLines(KbDetailPath); for (int i = 0; i < 3 && i < lines.Length; i++) kbDetail[i] = lines[i].Trim(); } catch { }
+    }
+    void SaveKbDetail() { try { File.WriteAllLines(KbDetailPath, kbDetail); } catch { } }
+
+    // For a mode: makes the output device of that name the default one, if it is there and is not already.
+    void SetOutputByName(string name)
+    {
+        string nowId, nowName; if (!AudioOut.Default(out nowId, out nowName)) nowId = "";
+        foreach (KeyValuePair<string, string> d in AudioOut.Devices())
+        {
+            if (!Config.SameDevice(d.Value, name)) continue;
+            outputWant = "";   // found: nothing left to wait for
+            if (d.Key == nowId) return;
+            Log("output " + d.Value + (AudioOut.SetDefault(d.Key) ? "" : ": could not be made the default"));
+            audioTicks = 99; SonarKick(true);
+            return;
+        }
+        Log("output " + name + ": no such device just now; it is switched to when it appears");
+    }
+    void SetOutput(string id)
+    {
+        if (!AudioOut.SetDefault(id)) Log("could not make " + id + " the default output device");
+        outputWant = "";   // chosen by hand: what the mode asked for is over
+        audioTicks = 99; SonarKick(true);   // show the change at once (after the job in hand, if there is one)
+    }
+
+    void ToggleWidgetTop()
+    {
+        Config.SaveSetting(configPath, "widget_on_top", cfg.WidgetOnTop ? "off" : "on");
+        cfg.WidgetOnTop = !cfg.WidgetOnTop;
+        if (window != null && !window.IsDisposed) window.ConfigChanged(true);   // the Widget page shows it too
+        UpdateTray();
+    }
+    void ToggleWidgetLock() { ToggleWidgetOption(false); }
+    void ToggleWidgetOption(bool snap)
+    {
+        Config.SaveSetting(configPath, snap ? "widget_snap" : "widget_lock", (snap ? cfg.WidgetSnap : cfg.WidgetLock) ? "off" : "on");
+        if (snap) cfg.WidgetSnap = !cfg.WidgetSnap; else cfg.WidgetLock = !cfg.WidgetLock;
+        if (window != null && !window.IsDisposed) window.ConfigChanged(true);   // the Settings page shows it too
+    }
+
     void TogglePause() { paused = !paused; if (!paused) ruleMode = -2; Tick(); }
 
     HubActions MakeActions()
@@ -1558,6 +2202,14 @@ class Hub : Form
         a.Exit = delegate { tray.Visible = false; Application.Exit(); };
         a.SetMode = delegate(int m) { if (m >= 0 && m < cfg.Modes.Count) SetMode(m, "Switched manually"); };
         a.TogglePause = delegate { TogglePause(); };
+        a.ToggleWidget = delegate { ToggleWidget(); };
+        a.ToggleWidgetLock = delegate { ToggleWidgetLock(); };
+        a.ToggleWidgetSnap = delegate { ToggleWidgetOption(true); };
+        a.ToggleWidgetTop = delegate { ToggleWidgetTop(); };
+        a.SetVolume = delegate(int ch, int pct) { SetVolume(ch, pct); };
+        a.ToggleMute = delegate(int ch) { ToggleMute(ch); };
+        a.OutputDevices = delegate { return OutputDevices(); };
+        a.SetOutput = delegate(string id) { SetOutput(id); };
         a.SetGame = delegate(string exe, int mode) { SetGame(exe, mode); };
         a.RunningPrograms = delegate
         {
@@ -1616,6 +2268,7 @@ class Hub : Form
         bool byGame = cfg.Games.Exists(delegate(KeyValuePair<string, int> g) { return string.Equals(g.Key, modeWhy, StringComparison.OrdinalIgnoreCase); });
         // Only a reason worth reading: a game holding the mode. "Follows the keyboard" and the like add nothing, and the window says when switching is paused.
         s.Why = curMode >= 0 && byGame ? modeWhy + " is running" : "";
+        s.Game = curMode >= 0 && byGame ? modeWhy : ""; s.WidgetOn = cfg.Widget;
         s.ModeNames = cfg.Modes.ConvertAll(delegate(Mode m) { return m.Name; }).ToArray();
 
         var kb = new DeviceInfo(); kb.Title = "Keyboard"; kb.Sub = "Keychron K10 HE" + (fwBuild > 0 && !stockFirmware ? "  ·  custom v" + fwBuild : "");
@@ -1670,6 +2323,7 @@ class Hub : Form
             ms.Add("Time left", TimeLeft(1, mouseBattery, mouseCharge != 0));
             ms.Add("Last report", Ago(lastMouse));
         }
+        if (ghubOn && cfg.NoteGhub && ms.Present) { ms.State = "G HUB is running"; ms.StateKind = 3; ms.Add("G HUB", "Running. Close it, or the mouse will not switch slots."); }
 
         var hs = new DeviceInfo(); hs.Title = "Headset"; hs.Sub = "SteelSeries Arctis Nova 7 Gen 2";
         if (headsets.Count == 0) { hs.Present = false; hs.State = "Not found"; hs.Add("Connection", "USB dongle not found"); }
@@ -1693,6 +2347,11 @@ class Hub : Form
             }
         }
         s.Devices = new DeviceInfo[] { kb, ms, hs };
+        s.MixGame = mixGame; s.MixChat = mixChat; s.Vol = new int[7]; s.VolMuted = new bool[7]; snPct.CopyTo(s.Vol, 0); snMuted.CopyTo(s.VolMuted, 0); s.Vol[6] = winVol; s.VolMuted[6] = winMuted;
+        s.SonarDown = snFailed && headsets.Count > 0; s.Output = outName.Length > 0 ? OutLabel(outName) : "";
+        s.OutputFull = outName;
+        s.MixOff = headsets.Count > 0 && mixGame < 0;
+        s.GgDown = ggDown && headsets.Count > 0;   // only worth saying to someone with the headset
         return s;
     }
 

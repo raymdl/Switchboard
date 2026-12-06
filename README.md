@@ -6,19 +6,21 @@ Switchboard (first released as K10Tray) is a small Windows tray app for the Keyc
 
 What it does:
 
-- **Switches modes automatically** when a game you've listed starts, and switches back when it closes. A mode is a named setup, such as "Desktop" or "Gaming", that sets the keyboard's HE profile and, if you want, its backlight (on at a brightness you choose, or off).
+- **Switches modes automatically** when a game you've listed starts, and switches back when it closes. A mode is a named setup, such as "Desktop" or "Gaming", that sets the keyboard's HE profile and, if you want, its backlight (on at a brightness you choose, or off) and the Windows audio output device.
 - **Shows the active mode and battery level** on the tray icon, plus a brief on-screen note when the mode changes (in the screen corner you choose).
 - **A window for everything else:** double-click the tray icon for a card per device (battery, charging and connection state, roughly how long the charge will last, and what the active profile is set to), the list of games, the modes and the settings.
 - **Shows what each profile does:** the keyboard reports its profile names as set in Keychron Launcher, the actuation point most of its keys use, how many keys are on rapid trigger, and its backlight.
-- **A quick panel:** right-click the tray icon for each battery, the modes and an auto-switch toggle.
+- **A quick panel:** right-click the tray icon for each battery, the modes and an auto-switch toggle. It also shows the audio output device (click it to switch to another) and sliders for the volume levels you choose.
+- **A status widget:** an optional small pane that shows the mode, each device's battery and your audio at a glance. It never takes the focus from a game. Choose its rows and their order, a card or ring layout, opacity, whether it stays on top, and whether it snaps to screen and window edges or is locked in place. The Widget page previews it as you change things.
+- **Audio at a glance:** the widget and the panel show Windows' output device and volume. Click a level in the widget, then turn the mouse wheel, to change it. Each output device can have its own choice of rows, so the speakers can show just the Windows volume while a headset shows its own levels. Output devices can be renamed, reordered and hidden from the switch menu.
 - **Low-battery and charged notifications.** "Charged" can be a level below full, such as 90%, for unplugging early.
 - **Locks the Windows key** (and the Win+Tab / Win+E keys) on the profiles you choose.
 - **Keeps the keyboard awake** while a listed game is running.
 
 It can also handle two other devices, if you have them. Each is optional and found automatically:
 
-- **Logitech mouse with onboard profiles:** shows its battery, active slot, polling rate and DPI, and a mode can also select one of the mouse's onboard profile slots, so the keyboard and mouse switch together. Tested only on a PRO X3 Superstrike, where each slot carries its own click (HITS) settings, DPI and polling rate; Switchboard reads those from the mouse and shows them for every slot that is switched on. Set the slots up in G HUB under *Settings → Onboard Mode*, then keep G HUB closed, or at least out of software mode, or it will override the slot.
-- **SteelSeries Arctis Nova 7 Gen 2 headset:** shows its battery and whether it is on.
+- **Logitech mouse with onboard profiles:** shows its battery, active slot, polling rate and DPI, and a mode can also select one of the mouse's onboard profile slots, so the keyboard and mouse switch together. Tested only on a PRO X3 Superstrike, where each slot carries its own click (HITS) settings, DPI and polling rate; Switchboard reads those from the mouse and shows them for every slot that is switched on. Set the slots up in G HUB under *Settings → Onboard Mode*, then keep G HUB closed, or at least out of software mode, or it will override the slot. Switchboard says so on the mouse's line while G HUB is running (this reminder can be switched off).
+- **SteelSeries Arctis Nova 7 Gen 2 headset:** shows its battery and whether it is on, and the position of its ChatMix dial. With SteelSeries GG running, the widget and the panel also show and set Sonar's channel levels (Game, Chat and the others), and can remind you when GG is not running.
 
 With a headset present, the icon shows the three batteries as a ring in thirds around the mode number: headset on top, keyboard lower left, mouse lower right. A battery that is charging has a white cap on its gauge that slowly pulses.
 
@@ -53,12 +55,13 @@ Before you flash:
 3. Run `Switchboard.exe`. On first run it creates `config.ini` next to itself; [app/config.example.ini](app/config.example.ini) shows every setting.
 4. Double-click the tray icon to open the window:
    - **Games:** *Add running program* or *Add program...* to link a game to a mode.
-   - **Modes:** what each mode sets, and the keyboard profiles to lock the Windows key on.
-   - **Settings:** switching, notifications, and *Start with Windows*.
+   - **Modes:** what each mode sets (keyboard profile and backlight, mouse slot, audio output), and the keyboard profiles to lock the Windows key on.
+   - **Widget:** the status widget's rows, look and position, and the names and order of your audio output devices.
+   - **Settings:** switching, notifications, reminders, and *Start with Windows*.
 
-A mode sets a keyboard profile and, if you want, a mouse slot and the keyboard's backlight. Leave one out of a mode to leave it alone. Switching the keyboard's profile with its Fn keys selects the first mode that uses that profile. The settings are kept in `config.ini`, which can also be edited by hand; modes are in its `[modes]` section, one per line: `Gaming = keyboard 2, mouse 2, light 60`.
+A mode sets a keyboard profile and, if you want, a mouse slot, the keyboard's backlight and the audio output device. Leave one out of a mode to leave it alone. Switching the keyboard's profile with its Fn keys selects the first mode that uses that profile. The settings are kept in `config.ini`, which can also be edited by hand; modes are in its `[modes]` section, one per line: `Gaming = keyboard 2, mouse 2, light 60, output Speakers (Realtek(R) Audio)`.
 
-Switchboard keeps a small `battery-history.csv` next to the exe, which is what the time-left estimate is worked out from.
+Switchboard keeps a small `battery-history.csv` next to the exe, which is what the time-left estimate is worked out from, and a `keyboard-profiles.txt` with what each keyboard profile was set to when it was last active.
 
 Run `Switchboard.exe --log` to write `Switchboard.log` next to the exe for troubleshooting.
 

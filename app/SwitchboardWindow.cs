@@ -112,6 +112,26 @@ class Segmented : Control
 // choice is spun to another value by scrolling the page it sits on. The wheel is passed to the scrolling panel instead.
 class SteadyCombo : ComboBox
 {
+    public SteadyCombo() { SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true); }
+
+    // The closed box: field colour, a grey edge (lighter while it has the focus or is open), the choice and a small arrow.
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics; Rectangle r = ClientRectangle;
+        using (var b = new SolidBrush(Ui.FieldBg)) g.FillRectangle(b, r);
+        using (var p = new Pen(Focused || DroppedDown ? Color.FromArgb(124, 126, 138) : Ui.Edge)) g.DrawRectangle(p, 0, 0, r.Width - 1, r.Height - 1);
+        string text = SelectedIndex >= 0 ? GetItemText(Items[SelectedIndex]) : "";
+        TextRenderer.DrawText(g, text, Font, new Rectangle(4, 0, r.Width - 24, r.Height), Enabled ? Color.White : Ui.Dim, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        int cx = r.Width - 12, cy = r.Height / 2;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var p = new Pen(Enabled ? Ui.Dim : Ui.Edge, 1.4f)) g.DrawLines(p, new Point[] { new Point(cx - 4, cy - 2), new Point(cx, cy + 2), new Point(cx + 4, cy - 2) });
+    }
+    protected override void OnSelectedIndexChanged(EventArgs e) { base.OnSelectedIndexChanged(e); Invalidate(); }
+    protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+    protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+    protected override void OnDropDownClosed(EventArgs e) { base.OnDropDownClosed(e); Invalidate(); }
+    protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Invalidate(); }
+
     [DllImport("user32.dll")] protected static extern IntPtr SendMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam);
 
     protected override void WndProc(ref Message m)
@@ -146,6 +166,42 @@ class SteadyCombo : ComboBox
     }
 }
 
+// Draws a grey edge round a drop-down's open list, over the one Windows gives it.
+class ListEdge : NativeWindow
+{
+    Control box;
+    public ListEdge(Control box) { this.box = box; }
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out RECT r);
+    [DllImport("user32.dll")] static extern IntPtr GetWindowDC(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
+    protected override void WndProc(ref Message m)
+    {
+        int msg = m.Msg;
+        base.WndProc(ref m);
+        if (msg == 0x0082) { ReleaseHandle(); return; }                      // WM_NCDESTROY
+        if (msg != 0x0085 && msg != 0x000F && msg != 0x0018 && msg != 0x0047) return;   // its frame or its inside painted, shown, moved or resized
+        RECT r; if (!GetWindowRect(Handle, out r)) return;
+        IntPtr dc = GetWindowDC(Handle); if (dc == IntPtr.Zero) return;
+        try
+        {
+            int w = r.Right - r.Left, h = r.Bottom - r.Top;
+            using (Graphics g = Graphics.FromHdc(dc)) using (var p = new Pen(Color.FromArgb(124, 126, 138))) using (var inside = new Pen(Ui.FieldBg))
+            {
+                g.DrawRectangle(p, 0, 0, w - 1, h - 1);
+                // Where the list lies against its box, the box's own edge is the line between the two: a second one would make it look thick.
+                if (box.IsDisposed || !box.IsHandleCreated) return;
+                Rectangle b = box.RectangleToScreen(box.ClientRectangle);
+                int x0 = Math.Max(1, b.Left + 1 - r.Left), x1 = Math.Min(w - 2, b.Right - 2 - r.Left);
+                if (x1 <= x0) return;
+                if (Math.Abs(r.Top - b.Bottom) <= 1) g.DrawLine(inside, x0, 0, x1, 0);
+                else if (Math.Abs(r.Bottom - b.Top) <= 1) g.DrawLine(inside, x0, h - 1, x1, h - 1);
+            }
+        }
+        finally { ReleaseDC(Handle, dc); }
+    }
+}
+
 // A drop-down whose open list shows a second, dimmer line of detail under each choice that has one. The closed box shows the choice alone.
 class DetailCombo : SteadyCombo
 {
@@ -162,8 +218,13 @@ class DetailCombo : SteadyCombo
         for (int i = 0; i < Items.Count; i++)
             w = Math.Max(w, Math.Max(TextRenderer.MeasureText(Items[i].ToString(), Font).Width, TextRenderer.MeasureText(DetailAt(i), Ui.F85).Width) + 18);
         DropDownWidth = w;
+        // The heights are asked for once and kept: say them again, as a choice's detail may have come or gone since.
+        for (int i = 0; i < Items.Count; i++) SendMessage(Handle, 0x0153, (IntPtr)i, (IntPtr)(DetailAt(i).Length > 0 ? 38 : 22));   // CB_SETITEMHEIGHT
         base.OnDropDown(e);
     }
+
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr hwnd, string app, string ids);
+    IntPtr themedList;
 
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out RECT r);
@@ -174,6 +235,7 @@ class DetailCombo : SteadyCombo
     {
         base.WndProc(ref m);
         if (m.Msg != 0x0134 || !DroppedDown) return;   // WM_CTLCOLORLISTBOX: lParam is the list's window
+        if (themedList != m.LParam) { themedList = m.LParam; SetWindowTheme(m.LParam, "DarkMode_Explorer", null); new ListEdge(this).AssignHandle(m.LParam); }   // a grey edge, not the accent-coloured one
         int want = 2; for (int i = 0; i < Items.Count; i++) want += DetailAt(i).Length > 0 ? 38 : 22;
         RECT r;
         if (GetWindowRect(m.LParam, out r) && r.Bottom - r.Top != want && r.Top + want <= Screen.FromControl(this).WorkingArea.Bottom)
@@ -202,6 +264,8 @@ class DetailCombo : SteadyCombo
 class LightSlider : Control
 {
     public int Min = 20, Max = 100, Step = 5;
+    public Color Fill = Ui.Accent;
+    public bool Dragging { get { return drag; } }
     public event EventHandler ValueChanged, Released;
     int val = 60; bool drag;
     const int Pad = 8;
@@ -242,9 +306,135 @@ class LightSlider : Control
         g.Clear(BackColor);
         int y = Height / 2, x = Pad + (int)Math.Round((Width - 2 * Pad) * (val - Min) / (double)(Max - Min));
         using (var track = new Pen(Ui.Edge, 4f)) { track.StartCap = track.EndCap = System.Drawing.Drawing2D.LineCap.Round; g.DrawLine(track, Pad, y, Width - Pad, y); }
-        using (var fill = new Pen(Enabled ? Ui.Accent : Ui.Dim, 4f)) { fill.StartCap = fill.EndCap = System.Drawing.Drawing2D.LineCap.Round; if (x > Pad) g.DrawLine(fill, Pad, y, x, y); }
+        using (var fill = new Pen(Enabled ? Fill : Ui.Dim, 4f)) { fill.StartCap = fill.EndCap = System.Drawing.Drawing2D.LineCap.Round; if (x > Pad) g.DrawLine(fill, Pad, y, x, y); }
         using (var knob = new SolidBrush(Color.White)) g.FillEllipse(knob, x - 6, y - 6, 12, 12);
         if (Focused) using (var ring = new Pen(Ui.Accent, 1.5f)) g.DrawEllipse(ring, x - 8, y - 8, 16, 16);
+    }
+}
+
+// A rounded label that is on or off at a click: green while it is on.
+class Pill : Control
+{
+    bool on;
+    public event EventHandler CheckedChanged;
+    public Pill(string text, bool on, Color back)
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        Text = text; this.on = on; Font = Ui.F9; BackColor = back; Cursor = Cursors.Hand;
+        Size = new Size(TextRenderer.MeasureText(text, Ui.F9).Width + 20, 24);
+    }
+    public bool Checked { get { return on; } set { if (on == value) return; on = value; Invalidate(); if (CheckedChanged != null) CheckedChanged(this, EventArgs.Empty); } }
+    protected override void OnClick(EventArgs e) { base.OnClick(e); Checked = !on; }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias; g.Clear(BackColor);
+        using (GraphicsPath gp = Ui.RoundRect(new Rectangle(0, 0, Width - 1, Height - 1), 11)) using (var b = new SolidBrush(on ? Color.FromArgb(47, 95, 58) : Color.FromArgb(48, 50, 59))) g.FillPath(b, gp);
+        TextRenderer.DrawText(g, Text, Font, ClientRectangle, on ? Color.White : Ui.Dim, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+    }
+}
+
+// While a menu of ours is open, a click on the window it belongs to only closes the menu: it does not also press what is under the mouse.
+class MenuShield : IMessageFilter
+{
+    Form owner; ContextMenuStrip[] menus; bool eatUp;
+    public MenuShield(Form owner, params ContextMenuStrip[] menus) { this.owner = owner; this.menus = menus; Application.AddMessageFilter(this); }
+    public void Remove() { Application.RemoveMessageFilter(this); }
+    public bool PreFilterMessage(ref Message m)
+    {
+        if (m.Msg == 0x202 || m.Msg == 0x205) { bool eat = eatUp; eatUp = false; return eat; }                    // a button let go: goes with the press that was kept back
+        if (m.Msg != 0x201 && m.Msg != 0x203 && m.Msg != 0x204 && m.Msg != 0x206) return false;                    // not a button pressed
+        eatUp = false;
+        if (owner.IsDisposed) return false;
+        ContextMenuStrip open = Array.Find(menus, delegate(ContextMenuStrip s) { return s.Visible; });
+        if (open == null) return false;
+        Control c = Control.FromChildHandle(m.HWnd);
+        if (c == null || c.FindForm() != owner) return false;
+        open.Close(); eatUp = true;
+        return true;
+    }
+}
+
+// The six dots to drag a row by.
+class Grip : Control
+{
+    public Grip()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        Size = new Size(14, 20); BackColor = Ui.Bg; Cursor = Cursors.SizeNS;
+    }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        e.Graphics.Clear(BackColor);
+        using (var b = new SolidBrush(Color.FromArgb(96, 98, 110)))
+            for (int c = 0; c < 2; c++) for (int r = 0; r < 3; r++) e.Graphics.FillRectangle(b, 4 + c * 4, 5 + r * 4, 2, 2);
+    }
+}
+
+// A list of things to show, a line each: a click switches a line on (green dot) or off, and a line with a grip can be dragged to
+// another place. Lines without one stay first.
+class OrderList : Control
+{
+    public class Item { public int Key; public string Text; public bool On, Fixed; }
+    public List<Item> Items = new List<Item>();
+    public event EventHandler Changed;
+    public const int RowH = 22;
+    int down = -1, downY; bool dragging;
+
+    public OrderList()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        BackColor = Ui.Card; Font = Ui.F9; Cursor = Cursors.Hand;
+    }
+    public void Add(int key, string text, bool on, bool fixedLine)
+    {
+        var it = new Item(); it.Key = key; it.Text = text; it.On = on; it.Fixed = fixedLine;
+        Items.Add(it); Height = Items.Count * RowH;
+    }
+    void Fire() { if (Changed != null) Changed(this, EventArgs.Empty); }
+    protected override void OnEnabledChanged(EventArgs e) { base.OnEnabledChanged(e); Cursor = Enabled ? Cursors.Hand : Cursors.Default; Invalidate(); }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.Button != MouseButtons.Left || e.Y < 0 || e.Y / RowH >= Items.Count) return;
+        down = e.Y / RowH; downY = e.Y; dragging = false; Invalidate();
+    }
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (down < 0 || e.Button != MouseButtons.Left) return;
+        if (!dragging && Math.Abs(e.Y - downY) > 4 && !Items[down].Fixed) { dragging = true; Invalidate(); }
+        if (!dragging) return;
+        int first = 0; while (first < Items.Count && Items[first].Fixed) first++;
+        int to = Math.Max(first, Math.Min(Items.Count - 1, (int)Math.Floor(e.Y / (double)RowH)));
+        if (to == down) return;
+        Item it = Items[down]; Items.RemoveAt(down); Items.Insert(to, it); down = to;
+        Invalidate(); Fire();
+    }
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (down >= 0 && !dragging && e.Button == MouseButtons.Left) { Items[down].On = !Items[down].On; Fire(); }
+        down = -1; dragging = false; Invalidate();
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias; g.Clear(BackColor);
+        Color grey = Color.FromArgb(96, 98, 110);
+        for (int i = 0; i < Items.Count; i++)
+        {
+            Item it = Items[i]; int y = i * RowH, mid = y + RowH / 2 - 1;
+            bool held = i == down && !it.Fixed;   // pressed, perhaps to be dragged: lit, with an outline while it moves
+            if (it.On || held)
+                using (GraphicsPath gp = Ui.RoundRect(new Rectangle(0, y, Width - 1, RowH - 3), 4)) using (var b = new SolidBrush(held ? Ui.Hover : Color.FromArgb(46, 48, 57))) g.FillPath(b, gp);
+            if (held && dragging) using (GraphicsPath gp = Ui.RoundRect(new Rectangle(0, y, Width - 2, RowH - 4), 4)) using (var p = new Pen(Ui.Accent)) g.DrawPath(p, gp);
+            if (it.On) using (var b = new SolidBrush(Enabled ? Ui.Accent : Color.FromArgb(70, 120, 82))) g.FillEllipse(b, 8, mid - 4, 8, 8);
+            else using (var p = new Pen(grey)) g.DrawEllipse(p, 8, mid - 4, 8, 8);
+            Ui.Text(g, it.Text, Font, it.On && Enabled ? Color.White : Ui.Dim, 25, mid - Ui.Measure(g, it.Text, Font).Height / 2);
+            if (!it.Fixed && Enabled) using (var b = new SolidBrush(grey))
+                for (int c = 0; c < 2; c++) for (int r = 0; r < 3; r++) g.FillRectangle(b, Width - 16 + c * 4, mid - 5 + r * 4, 2, 2);
+        }
     }
 }
 
@@ -301,7 +491,7 @@ static class Ui
     // With a detail function, the open list shows a second line under each choice.
     public static ComboBox MakeCombo(int width, Func<int, string> detail)
     {
-        SteadyCombo c; if (detail != null) { var d = new DetailCombo(); d.Detail = detail; c = d; } else c = new SteadyCombo();
+        var c = new DetailCombo(); c.Detail = detail;   // all of them drawn by us, so that every open list looks the same
         c.DropDownStyle = ComboBoxStyle.DropDownList; c.Width = width; c.BackColor = FieldBg; c.ForeColor = Color.White;
         c.HandleCreated += delegate { SetWindowTheme(c.Handle, "DarkMode_CFD", null); };   // Windows' dark drop-down, arrow included
         return c;
@@ -353,6 +543,45 @@ static class Ui
         return p;
     }
 
+    // A small box in the app's colours with a question and its answers as buttons, the first one the likely one. Returns the number of
+    // the button pressed (0 = first), or -1 if the box was closed without an answer.
+    public static int Ask(Form owner, string title, string text, params string[] answers)
+    {
+        using (var f = new Form())
+        {
+            f.Text = title; f.FormBorderStyle = FormBorderStyle.FixedDialog; f.MaximizeBox = false; f.MinimizeBox = false; f.ShowInTaskbar = false;
+            f.StartPosition = FormStartPosition.CenterParent; f.BackColor = Bg; f.ForeColor = Color.White; f.Font = F9; f.ShowIcon = false;
+            f.HandleCreated += delegate { DarkTitleBar(f); };
+            Label l = MakeLabel(text, false, F9); l.MaximumSize = new Size(380, 0); l.Location = new Point(20, 20);
+            f.Controls.Add(l);
+            int picked = -1, x = 20 + 380, y = 20 + l.PreferredHeight + 22;
+            for (int i = answers.Length - 1; i >= 0; i--)
+            {
+                int n = i;
+                Button b = MakeButton(answers[i], TextRenderer.MeasureText(answers[i], F9b).Width + 32, i == 0);
+                x -= b.Width; b.Location = new Point(x, y); x -= 8;
+                b.Click += delegate { picked = n; f.Close(); };
+                f.Controls.Add(b);
+                if (i == 0) f.AcceptButton = b;
+            }
+            f.ClientSize = new Size(420, y + 30 + 18);
+            f.ShowDialog(owner);
+            return picked;
+        }
+    }
+
+    // A group's title, with a line under it across the page.
+    public static Panel Section(string text)
+    {
+        var p = new Panel(); p.Size = new Size(RowW, 29); p.BackColor = Bg;
+        p.Paint += delegate(object s, PaintEventArgs e)
+        {
+            Text(e.Graphics, text, F9b, Color.FromArgb(215, 215, 222), 16, 6);
+            using (var line = new Pen(Color.FromArgb(52, 54, 63))) e.Graphics.DrawLine(line, 16, 25, RowW - 17, 25);
+        };
+        return p;
+    }
+
     public static Panel Heading(string text, string note)
     {
         var p = new Panel(); p.Size = new Size(RowW, note == null ? 40 : 58); p.BackColor = Bg;
@@ -394,15 +623,22 @@ class Flyout : Form
     static string SubText(DeviceInfo d)
     {
         bool known = d.Percent >= 0 && d.Percent <= 100;
+        if (d.StateKind == 3) return d.State;
         return d.Short + (d.State != "Connected" || !known ? (d.Short.Length > 0 ? "  ·  " : "") + d.State : "");
     }
     HubActions a;
     HubStatus st = new HubStatus();
     List<DeviceInfo> shown = new List<DeviceInfo>();
     Segmented seg = new Segmented();
-    ToggleSwitch auto = new ToggleSwitch();
+    ToggleSwitch auto = new ToggleSwitch(), wid = new ToggleSwitch();
     Button open, exit;
-    int hover = -1, sep1, autoY, sep2, devTop;
+    int hover = -1, sep1, autoY, widY, sep2, devTop;
+    // Under the devices, the audio chosen for the widget: the ChatMix dial (shown only) and a slider for each of Sonar's levels.
+    // A click on a level's figure mutes it.
+    static readonly Color Blue = Color.FromArgb(100, 160, 240), MutedFill = Color.FromArgb(96, 100, 112);
+    LightSlider[] vol = new LightSlider[7];
+    List<int> audio = new List<int>();   // as in the widget: 0 = the ChatMix dial, 1-7 = a level, 20 = the note that GG is not running, 21 = the output device
+    int sep3, audTop; bool syncing;
 
     public Flyout(HubActions a, HubStatus s)
     {
@@ -410,13 +646,21 @@ class Flyout : Form
         FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true; StartPosition = FormStartPosition.Manual;
         BackColor = Ui.Bg; ForeColor = Color.White; Font = Ui.F9; DoubleBuffered = true;
         auto.BackColor = Ui.Bg; auto.Click += delegate { a.TogglePause(); };
+        wid.BackColor = Ui.Bg; wid.Click += delegate { a.ToggleWidget(); }; wid.Size = new Size(30, 16);
         auto.Size = new Size(30, 16); seg.RowH = 30;   // compact, to sit with the thin battery bars
         open = Ui.MakeButton("Open", 50, false); open.Height = 24;
         open.Click += delegate { a.OpenWindow(0); Close(); };
         exit = Ui.MakeButton("Exit", 44, false); exit.Height = 24; exit.ForeColor = Ui.Dim; exit.Click += delegate { a.Exit(); };
         foreach (Button b in new Button[] { open, exit }) { b.BackColor = Ui.Bg; b.FlatAppearance.MouseOverBackColor = Color.FromArgb(46, 48, 57); b.FlatAppearance.MouseDownBackColor = Color.FromArgb(46, 48, 57); }
         seg.BackColor = Ui.Bg; seg.Picked += delegate(int i) { a.SetMode(i); };
-        Controls.AddRange(new Control[] { seg, auto, open, exit });
+        Controls.AddRange(new Control[] { seg, auto, wid, open, exit });
+        for (int i = 0; i < vol.Length; i++)
+        {
+            int ch = i; var sl = new LightSlider();
+            sl.Min = 0; sl.Step = 1; sl.Fill = Blue; sl.Visible = false; sl.TabStop = false;
+            sl.ValueChanged += delegate { if (!syncing && a.SetVolume != null) a.SetVolume(ch, sl.Value); };
+            vol[i] = sl; Controls.Add(sl);
+        }
         SetStatus(s);
     }
 
@@ -432,6 +676,7 @@ class Flyout : Form
         {
             if (IsDisposed || Form.ActiveForm == this) return;
             if (Form.ActiveForm is Overlay) { Activate(); return; }
+            if (outMenu.Visible) return;   // its own menu is up: stay
             Close();
         });
     }
@@ -461,7 +706,23 @@ class Flyout : Form
             need = Math.Max(need, Pad + 2 + text + (known ? 14 + 40 + 40 : 0) + Pad + 2);
         }
         W = Math.Min(MaxW, need);
-        auto.Checked = !s.Paused;
+        auto.Checked = !s.Paused; wid.Checked = s.WidgetOn;
+        audio.Clear();
+        int mask = a.Cfg != null ? a.Cfg().WidgetAudio : 0;
+        if (a.Cfg != null) HubStatus.AudioRows(a.Cfg(), s, audio);
+        if ((mask & 128) != 0 && s.Output.Length > 0) audio.Insert(0, 21);
+        if (a.Cfg != null && HubStatus.GgNote(a.Cfg(), s)) audio.Add(20);
+        syncing = true;
+        for (int i = 0; i < vol.Length; i++)
+        {
+            bool on = audio.Contains(i + 1);
+            vol[i].Visible = on;
+            if (!on) continue;
+            if (!vol[i].Dragging) vol[i].Value = s.Vol[i];
+            Color fill = (i < s.VolMuted.Length && s.VolMuted[i]) || (s.MixOff && i < 6) ? MutedFill : Blue;
+            if (vol[i].Fill != fill) { vol[i].Fill = fill; vol[i].Invalidate(); }
+        }
+        syncing = false;
         Arrange();
         Invalidate();
     }
@@ -475,10 +736,17 @@ class Flyout : Form
         sep1 = y; y += 7;
         seg.SetBounds(Pad, y, W - 2 * Pad, seg.HeightFor());
         y += seg.Height + 3;
-        autoY = y; auto.Location = new Point(W - Pad - auto.Width, y + (AutoH - auto.Height) / 2); y += AutoH + 3;
+        autoY = y; auto.Location = new Point(W - Pad - auto.Width, y + (AutoH - auto.Height) / 2); y += AutoH;
+        widY = y; wid.Location = new Point(W - Pad - wid.Width, y + (AutoH - wid.Height) / 2); y += AutoH + 3;
         sep2 = y; y += 6;
         devTop = y;
         y += shown.Count * RowH + 5;
+        if (audio.Count > 0)
+        {
+            sep3 = y; y += 6; audTop = y;
+            for (int i = 0; i < audio.Count; i++) if (audio[i] > 0 && audio[i] <= 7) vol[audio[i] - 1].SetBounds(Pad + 50, audTop + i * RowH + (RowH - 20) / 2, W - 2 * Pad - 50 - 42, 20);
+            y += audio.Count * RowH + 5;
+        }
         int bottom = Bottom;
         ClientSize = new Size(W, y);
         if (Visible)
@@ -496,10 +764,61 @@ class Flyout : Form
     {
         base.OnMouseMove(e);
         int h = RowAt(e.Location);
-        if (h != hover) { hover = h; Cursor = h >= 0 ? Cursors.Hand : Cursors.Default; Invalidate(); }
+        Cursor = h >= 0 || MuteAt(e.Location) >= 0 || OutAt(e.Location) ? Cursors.Hand : Cursors.Default;
+        if (h != hover) { hover = h; Invalidate(); }
     }
     protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); if (hover != -1) { hover = -1; Invalidate(); } }
-    protected override void OnMouseClick(MouseEventArgs e) { base.OnMouseClick(e); if (RowAt(e.Location) >= 0) { a.OpenWindow(0); Close(); } }
+    // The channel whose figure is at p, -1 when none is.
+    int MuteAt(Point p)
+    {
+        for (int i = 0; i < audio.Count; i++) if (audio[i] > 0 && audio[i] <= 7 && new Rectangle(W - Pad - 44, audTop + i * RowH, 46, RowH).Contains(p)) return audio[i] - 1;
+        return -1;
+    }
+    protected override void OnMouseClick(MouseEventArgs e)
+    {
+        base.OnMouseClick(e);
+        int m = MuteAt(e.Location);
+        if (RowAt(e.Location) >= 0) { a.OpenWindow(0); Close(); }
+        else if (m >= 0 && a.ToggleMute != null) a.ToggleMute(m);
+        else if (OutAt(e.Location)) ShowOutputMenu();
+    }
+
+    // The output device's row: a click on it lists the devices to change to, as on the widget.
+    ContextMenuStrip outMenu = new ContextMenuStrip();
+    bool OutAt(Point p)
+    {
+        for (int i = 0; i < audio.Count; i++) if (audio[i] == 21 && new Rectangle(5, audTop + i * RowH, W - 10, RowH).Contains(p)) return true;
+        return false;
+    }
+    void ShowOutputMenu()
+    {
+        if (a.OutputDevices == null) return;
+        outMenu.ShowCheckMargin = false; outMenu.ShowImageMargin = false;   // the tick is drawn at the right, as in the other menus
+        outMenu.Items.Clear();
+        foreach (Tuple<string, string, bool> d in a.OutputDevices())
+        {
+            string id = d.Item1;
+            var item = new ToolStripMenuItem(d.Item2, null, delegate { a.SetOutput(id); });
+            item.Checked = d.Item3; outMenu.Items.Add(item);
+        }
+        if (outMenu.Items.Count == 0) return;
+        if (!outMenuHooked) { outMenuHooked = true; outMenu.Closed += delegate(object s, ToolStripDropDownClosedEventArgs e)
+        {
+            // A device chosen, or the menu closed by a click on the panel: the panel takes over again. Closed by a click elsewhere: the panel goes too.
+            bool stay = e.CloseReason == ToolStripDropDownCloseReason.ItemClicked || Bounds.Contains(Cursor.Position);
+            if (IsHandleCreated && !IsDisposed) BeginInvoke((MethodInvoker)delegate { if (IsDisposed || Form.ActiveForm == this) return; if (stay) Activate(); else Close(); });
+        }; }
+        // Under the device's name (above it if there is no room), and kept on the panel's own screen.
+        int row = audio.IndexOf(21); Rectangle wa = Screen.FromControl(this).WorkingArea; Size sz = outMenu.GetPreferredSize(Size.Empty);
+        Point at = PointToScreen(new Point(Pad + 56, audTop + (row + 1) * RowH - 2));
+        if (at.Y + sz.Height > wa.Bottom) at.Y = PointToScreen(new Point(0, audTop + row * RowH + 2)).Y - sz.Height;
+        at.X = Math.Max(wa.Left, Math.Min(at.X, wa.Right - sz.Width));
+        outMenu.Show(at);
+    }
+    bool outMenuHooked;
+    MenuShield shield;
+    protected override void OnLoad(EventArgs e) { base.OnLoad(e); shield = new MenuShield(this, outMenu); }
+    protected override void Dispose(bool disposing) { if (disposing) { if (shield != null) shield.Remove(); outMenu.Dispose(); } base.Dispose(disposing); }
 
     protected override void OnPaint(PaintEventArgs e)
     {
@@ -516,7 +835,7 @@ class Flyout : Form
             // After the name, dimmer: the profile or slot in effect, then any state worth saying. Cut short with an ellipsis before it reaches the bar.
             string sub = SubText(d);
             int subX = left + nameSize.Width + 8, subRight = known ? right - 40 - 40 - 10 : right;
-            if (sub.Length > 0 && subRight > subX) TextRenderer.DrawText(g, sub, Ui.F85, new Rectangle(subX, r.Y, subRight - subX, r.Height), Ui.Dim, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+            if (sub.Length > 0 && subRight > subX) TextRenderer.DrawText(g, sub, Ui.F85, new Rectangle(subX, r.Y, subRight - subX, r.Height), d.StateKind == 3 ? Ui.Amber : Ui.Dim, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
             if (!known) continue;
             string pct = d.Percent + "%";
             Size ps = Ui.Measure(g, pct, Ui.F9);
@@ -529,15 +848,464 @@ class Flyout : Form
             if (d.Charging) using (GraphicsPath gp = Ui.RoundRect(new Rectangle(Math.Min(bar.X + fillW - 2, bar.Right - 6), bar.Y, 6, bar.Height), 2)) g.FillPath(Brushes.White, gp);
         }
         g.SmoothingMode = SmoothingMode.None;
+        for (int i = 0; i < audio.Count; i++)
+        {
+            int rowY = audTop + i * RowH, mid = rowY + RowH / 2, ch = audio[i] - 1, right = W - Pad - 2;
+            if (ch == 20)
+            {
+                Ui.Text(g, "Audio", Ui.F9, Ui.Dim, Pad + 2, mid - Ui.Measure(g, "X", Ui.F9).Height / 2);
+                TextRenderer.DrawText(g, st.Output, Ui.F9, new Rectangle(Pad + 58, rowY, right - Pad - 58, RowH), Color.White, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+                continue;
+            }
+            if (ch == 19) { Ui.Text(g, "SteelSeries GG is not running", Ui.F9, Ui.Amber, Pad + 2, mid - Ui.Measure(g, "X", Ui.F9).Height / 2); continue; }
+            string name, val; Color nameC = Color.White, valC = Color.FromArgb(225, 225, 230);
+            if (ch < 0)
+            {
+                double pos = 0.5 + (st.MixChat - st.MixGame) / 200.0;   // 0 = all game, 1 = all chat
+                bool even = Math.Abs(pos - 0.5) <= 0.03;
+                name = "ChatMix"; val = even ? "" : pos < 0.5 ? "Game" : "Chat";
+                if (st.MixGame < 0) { val = "Off"; nameC = valC = Ui.Dim; } else if (!even) nameC = valC = Ui.Amber;
+                var bar = new Rectangle(Pad + 58, mid - 2, W - 2 * Pad - 50 - 42 - 16, 4);
+                using (var track = new SolidBrush(Color.FromArgb(52, 54, 63))) g.FillRectangle(track, bar);
+                using (var tick = new SolidBrush(Ui.Edge)) g.FillRectangle(tick, bar.X + bar.Width / 2, mid - 4, 1, 8);
+                if (st.MixGame >= 0) using (var mark = new SolidBrush(even ? Color.White : Ui.Amber)) g.FillRectangle(mark, bar.X + (int)Math.Round(pos * (bar.Width - 3)), mid - 5, 3, 10);
+            }
+            else
+            {
+                bool muted = ch < st.VolMuted.Length && st.VolMuted[ch];
+                name = Sonar.Names[ch]; val = muted ? "Muted" : st.Vol[ch] + "%";
+                if (muted || (st.MixOff && ch < 6)) nameC = valC = Ui.Dim;
+            }
+            Ui.Text(g, name, Ui.F9, nameC, Pad + 2, mid - Ui.Measure(g, name, Ui.F9).Height / 2);
+            Size vs = Ui.Measure(g, val, Ui.F9);
+            Ui.Text(g, val, Ui.F9, valC, right - vs.Width, mid - vs.Height / 2);
+        }
         using (var line = new Pen(Color.FromArgb(44, 46, 54)))
         {
             g.DrawLine(line, Pad, sep1, W - Pad - 1, sep1);
             g.DrawLine(line, Pad, sep2, W - Pad - 1, sep2);
+            if (audio.Count > 0) g.DrawLine(line, Pad, sep3, W - Pad - 1, sep3);
         }
         Size titleSize = Ui.Measure(g, "Switchboard", Ui.F9b);
         Ui.Text(g, "Switchboard", Ui.F9b, Color.White, Pad + 2, HeadY + (HeadH - titleSize.Height) / 2);
         Size autoSize = Ui.Measure(g, "Auto-switch", Ui.F9);
         Ui.Text(g, "Auto-switch", Ui.F9, st.Paused ? Ui.Dim : Color.White, Pad + 2, autoY + (AutoH - autoSize.Height) / 2);
+        Ui.Text(g, "Widget", Ui.F9, st.WidgetOn ? Color.White : Ui.Dim, Pad + 2, widY + (AutoH - autoSize.Height) / 2);
+    }
+}
+
+// The status widget: a small pane that stays on top of other windows and shows things - the mode, and each device's battery with
+// a little detail. It never takes the focus. Drag it to move it, double-click for the main window, right-click to hide it.
+// Beside the devices it can show the headset's ChatMix dial and Sonar's levels. A level is the one thing that can be changed here:
+// click it, then turn the mouse wheel; it lets go again after a few seconds or when the mouse leaves.
+// Two layouts, chosen on the Settings page: "card" has a row per device like the tray panel, "rings" a ring per device.
+class StatusWidget : Form
+{
+    // With the mode line and three devices the card is 96 pixels high, the height of NZXT CAM's mini mode, to sit beside it.
+    const int Pad = 12, RowH = 21, HeadH = 20, Ring = 52, TileGap = 12, MaxTile = 110, AudGap = 11, AudW = 150;
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hwnd);
+    delegate bool EnumProc(IntPtr hwnd, IntPtr l);
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out RECT value, int size);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out int value, int size);
+    List<Rectangle> others = new List<Rectangle>();   // the other windows on screen when a drag began, to snap to
+    ToolStripMenuItem lockItem, snapItem, topItem;
+    HubActions a;
+    Config cfg = new Config();
+    HubStatus st = new HubStatus();
+    List<DeviceInfo> shown = new List<DeviceInfo>();
+    ContextMenuStrip menu = new ContextMenuStrip();
+    bool dragging, moved; Point grab;
+    int tileW;
+    List<int> audio = new List<int>();   // the audio rows: 0 = the ChatMix dial, 1-7 = a level (Sonar.Names order, plus one), 20 = the note that GG is not running, 21 = the output device
+    bool headOut;                         // the output device is named in the heading line, beside "Audio"
+    bool HasAudio { get { return audio.Count > 0 || headOut; } }
+    int mainW;                            // the width of the part with the mode and the devices; the audio rows follow it
+    int armed = -1, downRow = -1, menuCh = -1;   // the channel the wheel changes, the row a click began on, the channel the menu is for
+    Timer disarm = new Timer();
+    ToolStripMenuItem muteItem; ToolStripSeparator muteSep = new ToolStripSeparator();
+    MenuShield shield;
+    ContextMenuStrip outMenu = new ContextMenuStrip(); bool downOut;   // the output devices to choose from, and whether a click began on the device's name
+
+    public StatusWidget(HubActions a)
+    {
+        this.a = a;
+        FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true; StartPosition = FormStartPosition.Manual;
+        BackColor = Ui.Bg; ForeColor = Color.White; Font = Ui.F9; DoubleBuffered = true;
+        muteItem = new ToolStripMenuItem("Mute", null, delegate { if (menuCh >= 0 && a.ToggleMute != null) a.ToggleMute(menuCh); });
+        menu.Items.Add(muteItem); menu.Items.Add(muteSep);
+        disarm.Interval = 4000; disarm.Tick += delegate { Disarm(); };
+        menu.ShowCheckMargin = false; menu.ShowImageMargin = false;
+        outMenu.ShowCheckMargin = false; outMenu.ShowImageMargin = false;   // the tick is drawn at the right, as in the other menus
+        shield = new MenuShield(this, menu, outMenu);
+        menu.Items.Add("Open Switchboard", null, delegate { a.OpenWindow(0); });
+        menu.Items.Add("Widget settings", null, delegate { a.OpenWindow(3); });
+        topItem = new ToolStripMenuItem("Always on top", null, delegate { if (a.ToggleWidgetTop != null) a.ToggleWidgetTop(); });
+        menu.Items.Add(topItem);
+        lockItem = new ToolStripMenuItem("Lock position", null, delegate { a.ToggleWidgetLock(); });
+        menu.Items.Add(lockItem);
+        snapItem = new ToolStripMenuItem("Snap to edges", null, delegate { a.ToggleWidgetSnap(); });
+        menu.Items.Add(snapItem);
+        menu.Items.Add("Hide widget", null, delegate { a.ToggleWidget(); });
+        menu.Opening += delegate { lockItem.Checked = cfg.WidgetLock; snapItem.Checked = cfg.WidgetSnap; topItem.Checked = cfg.WidgetOnTop; };
+    }
+
+    // The visible windows of other programs, by the frame as it is drawn.
+    void FindWindows()
+    {
+        others.Clear(); IntPtr me = Handle;
+        EnumWindows(delegate(IntPtr h, IntPtr l)
+        {
+            RECT r; int cloaked;
+            if (h == me || !IsWindowVisible(h) || IsIconic(h)) return true;
+            if (DwmGetWindowAttribute(h, 14, out cloaked, 4) == 0 && cloaked != 0) return true;   // hidden by Windows (another desktop, a suspended app)
+            if (DwmGetWindowAttribute(h, 9, out r, 16) != 0 || r.R - r.L < 40 || r.B - r.T < 20) return true;
+            others.Add(Rectangle.FromLTRB(r.L, r.T, r.R, r.B));
+            return true;
+        }, IntPtr.Zero);
+    }
+
+    // Where a drag to p ends up: within a few pixels of an edge of the screen (or of its area clear of the taskbar) it sits on that edge,
+    // and beside another window it lines up with that window's edges or sits against them.
+    Point Snap(Point p)
+    {
+        const int Near = 10;
+        int w = Width, h = Height, bestX = Near + 1, bestY = Near + 1, x = p.X, y = p.Y;
+        Screen sc = Screen.FromRectangle(new Rectangle(p, Size));
+        var rects = new List<Rectangle>(others); rects.Insert(0, sc.Bounds); rects.Insert(0, sc.WorkingArea);
+        for (int i = 0; i < rects.Count; i++)
+        {
+            Rectangle r = rects[i]; bool screen = i < 2;
+            bool besideV = screen || (p.Y < r.Bottom + Near && p.Y + h > r.Top - Near), besideH = screen || (p.X < r.Right + Near && p.X + w > r.Left - Near);
+            int[] xs = screen ? new int[] { r.Left, r.Right - w } : new int[] { r.Left, r.Right - w, r.Left - w, r.Right };
+            int[] ys = screen ? new int[] { r.Top, r.Bottom - h } : new int[] { r.Top, r.Bottom - h, r.Top - h, r.Bottom };
+            if (besideV) foreach (int c in xs) if (Math.Abs(c - p.X) < bestX) { bestX = Math.Abs(c - p.X); x = c; }
+            if (besideH) foreach (int c in ys) if (Math.Abs(c - p.Y) < bestY) { bestY = Math.Abs(c - p.Y); y = c; }
+        }
+        return new Point(x, y);
+    }
+
+    protected override bool ShowWithoutActivation { get { return true; } }
+    // Tool window (not in Alt+Tab) and never activated: a click on it does not take the focus from a game. Above other windows while TopMost is set.
+    protected override CreateParams CreateParams { get { CreateParams cp = base.CreateParams; cp.ExStyle |= 0x80 | 0x08000000; return cp; } }
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Ui.RoundCorners(this); }
+    protected override void Dispose(bool disposing) { if (disposing) { shield.Remove(); menu.Dispose(); outMenu.Dispose(); disarm.Dispose(); } base.Dispose(disposing); }
+
+    int AudioTop() { return (Rings ? 6 : 4) + (cfg.WidgetMode ? HeadH + 5 : 0); }
+    int AudioRowAt(Point p)
+    {
+        if (audio.Count == 0 || p.X < mainW || p.Y < AudioTop()) return -1;
+        int i = (p.Y - AudioTop()) / RowH;
+        return i < audio.Count ? i : -1;
+    }
+    bool IsLevel(int row) { return row >= 0 && row < audio.Count && audio[row] > 0 && audio[row] <= 7; }
+    // Whether p is on the output device's name: the heading line of the audio part, or the row it has when there is no heading.
+    bool OutputAt(Point p)
+    {
+        if (headOut) return p.X >= mainW && p.Y < AudioTop();
+        int row = AudioRowAt(p);
+        return row >= 0 && audio[row] == 21;
+    }
+    void ShowOutputMenu()
+    {
+        if (a.OutputDevices == null) return;
+        outMenu.Items.Clear();
+        foreach (Tuple<string, string, bool> d in a.OutputDevices())
+        {
+            string id = d.Item1;
+            var item = new ToolStripMenuItem(d.Item2, null, delegate { a.SetOutput(id); });
+            item.Checked = d.Item3; outMenu.Items.Add(item);
+        }
+        if (outMenu.Items.Count == 0) return;
+        SetForegroundWindow(Handle);   // so that the menu closes on a click elsewhere
+        outMenu.Show(Cursor.Position);
+    }
+    void Disarm() { disarm.Stop(); if (armed >= 0) { armed = -1; Invalidate(); } }
+
+    bool Rings { get { return cfg.WidgetLayout == "rings"; } }
+    static bool Known(DeviceInfo d) { return d.Percent >= 0 && d.Percent <= 100; }
+
+    // "About 3 days  ·  1.2% a day" on the Devices page becomes "3 days left" here; no figure, no text.
+    static string TimeLeft(DeviceInfo d)
+    {
+        foreach (KeyValuePair<string, string> l in d.Lines)
+            if (l.Key == "Time left" && l.Value.StartsWith("About "))
+            {
+                string v = l.Value.Substring(6); int dot = v.IndexOf("  ");
+                return (dot > 0 ? v.Substring(0, dot) : v) + " left";
+            }
+        return "";
+    }
+
+    // The details chosen in the settings, for one device: profile or slot, any state worth saying, time left.
+    // A device with no battery reading always says why. With one set, only the most telling detail is given (the rings have room for one).
+    string Detail(DeviceInfo d, bool one)
+    {
+        bool known = Known(d);
+        if (d.StateKind == 3) return d.State;   // something to put right: said alone, in place of the usual details
+        string profile = (cfg.WidgetDetails & 1) != 0 ? d.Short : "";
+        string state = !known || ((cfg.WidgetDetails & 2) != 0 && d.State != "Connected") ? d.State : "";
+        string left = (cfg.WidgetDetails & 4) != 0 && known && !d.Charging ? TimeLeft(d) : "";
+        if (one) return state.Length > 0 ? state : profile.Length > 0 ? profile : left;
+        var parts = new List<string>();
+        foreach (string p in new string[] { profile, state, left }) if (p.Length > 0) parts.Add(p);
+        return string.Join("  ·  ", parts.ToArray());
+    }
+
+    string ModeNote() { return st.Paused ? "Auto-switch off" : st.Game; }
+    int ModeLineWidth()
+    {
+        string note = ModeNote();
+        return TextRenderer.MeasureText("Mode", Ui.F9).Width + 8 + TextRenderer.MeasureText(st.ModeTitle, Ui.F9b).Width + (note.Length > 0 ? 16 + TextRenderer.MeasureText(note, Ui.F85).Width : 0);
+    }
+
+    // The settings and readings to show. Sized to what they need, and kept where it was dragged to (bottom right until then), on the screen.
+    public void Apply(Config c, HubStatus s)
+    {
+        cfg = c; st = s;
+        shown.Clear();
+        foreach (int i in c.DeviceOrder()) if (i < s.Devices.Length && s.Devices[i].Present) shown.Add(s.Devices[i]);
+        if (TopMost != c.WidgetOnTop) TopMost = c.WidgetOnTop;
+        double solid = c.WidgetOpacity / 100.0;
+        if (Math.Abs(Opacity - solid) > 0.001) Opacity = solid;
+
+        int head = c.WidgetMode ? HeadH + 5 : 0, w, h;
+        if (Rings)
+        {
+            tileW = 60;
+            foreach (DeviceInfo d in shown)
+                tileW = Math.Max(tileW, Math.Max(TextRenderer.MeasureText(d.Title, Ui.F9).Width, TextRenderer.MeasureText(Detail(d, true), Ui.F85).Width));
+            tileW = Math.Min(tileW, MaxTile);
+            w = 2 * Pad + shown.Count * tileW + Math.Max(0, shown.Count - 1) * TileGap;
+            h = 6 + head + (shown.Count > 0 ? 4 + Ring + 4 + 17 + 16 : 0) + 8;
+        }
+        else
+        {
+            w = 200;
+            foreach (DeviceInfo d in shown)
+            {
+                string sub = Detail(d, false);
+                int text = TextRenderer.MeasureText(d.Title, Ui.F9).Width + (sub.Length > 0 ? 8 + TextRenderer.MeasureText(sub, Ui.F85).Width : 0);
+                w = Math.Max(w, Pad + text + (Known(d) ? 14 + 40 + 40 : 0) + Pad);
+            }
+            w = Math.Min(w, 340);
+            h = 4 + head + shown.Count * RowH + 4;
+        }
+        if (c.WidgetMode) w = Math.Max(w, 2 * Pad + ModeLineWidth());
+        audio.Clear();
+        HubStatus.AudioRows(c, s, audio);
+        // The output device goes beside the heading while there is one (the mode line), and has a row of its own otherwise.
+        bool hasOut = (c.WidgetAudio & 128) != 0 && s.Output.Length > 0;
+        headOut = hasOut && c.WidgetMode;
+        if (hasOut && !headOut) audio.Insert(0, 21);
+        if (HubStatus.GgNote(c, s)) audio.Add(20);   // levels are wanted and cannot be had: say why, so that GG gets started again
+        if (armed >= 0 && !audio.Contains(armed + 1)) Disarm();
+        if (!c.WidgetMode && shown.Count == 0 && !HasAudio) { w = 200; h = 38; }   // nothing chosen, or nothing found: a line saying so
+        mainW = w;
+        if (HasAudio) { w += AudGap + AudW + Pad; h = Math.Max(h, (Rings ? 6 : 4) + head + audio.Count * RowH + 4); }
+        if (ClientSize != new Size(w, h)) ClientSize = new Size(w, h);
+        if (!dragging)
+        {
+            Rectangle pw = Screen.PrimaryScreen.WorkingArea;
+            Point want = c.WidgetX == int.MinValue ? new Point(pw.Right - 16 - Width, pw.Bottom - 16 - Height) : new Point(c.WidgetX, c.WidgetY);
+            Rectangle wa = Screen.FromPoint(want).WorkingArea;
+            want.X = Math.Max(wa.Left, Math.Min(want.X, wa.Right - Width)); want.Y = Math.Max(wa.Top, Math.Min(want.Y, wa.Bottom - Height));
+            if (Location != want) Location = want;
+        }
+        Invalidate();
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.Button == MouseButtons.Left) { downRow = AudioRowAt(e.Location); downOut = OutputAt(e.Location); }
+        if (e.Button == MouseButtons.Left && !cfg.WidgetLock) { dragging = true; moved = false; grab = e.Location; if (cfg.WidgetSnap) FindWindows(); }
+    }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); Disarm(); }
+    // With a level clicked: a notch of the wheel is five percent.
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        if (armed < 0 || armed >= st.Vol.Length || st.Vol[armed] < 0 || e.Delta == 0 || a.SetVolume == null) return;
+        disarm.Stop(); disarm.Start();
+        a.SetVolume(armed, Math.Max(0, Math.Min(100, (st.Vol[armed] + 2) / 5 * 5 + (e.Delta > 0 ? 5 : -5))));
+    }
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (e.Button == MouseButtons.None) Cursor = IsLevel(AudioRowAt(e.Location)) || OutputAt(e.Location) ? Cursors.Hand : Cursors.Default;
+        if (!dragging || e.Button != MouseButtons.Left || (!moved && Math.Abs(e.X - grab.X) < 3 && Math.Abs(e.Y - grab.Y) < 3)) return;
+        Point p = Cursor.Position; moved = true;
+        p = new Point(p.X - grab.X, p.Y - grab.Y);
+        Location = cfg.WidgetSnap ? Snap(p) : p;
+    }
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (e.Button == MouseButtons.Left)
+        {
+            bool wasDrag = dragging && moved; int row = downRow;
+            dragging = false; downRow = -1;
+            if (wasDrag)
+            {
+                cfg.WidgetX = Left; cfg.WidgetY = Top;
+                try { Config.SaveSetting(a.ConfigPath, "widget_pos", Left + ", " + Top); } catch { }
+            }
+            else if (downOut && OutputAt(e.Location)) ShowOutputMenu();   // a click on the output device: the others to choose from
+            else if (IsLevel(row) && AudioRowAt(e.Location) == row)   // a click on a level: the wheel changes it now, or no longer
+            {
+                if (armed == audio[row] - 1) Disarm();
+                else { armed = audio[row] - 1; disarm.Stop(); disarm.Start(); Invalidate(); }
+            }
+        }
+        else if (e.Button == MouseButtons.Right)
+        {
+            int row = AudioRowAt(e.Location);
+            menuCh = IsLevel(row) ? audio[row] - 1 : -1;
+            muteItem.Visible = muteSep.Visible = menuCh >= 0;
+            if (menuCh >= 0) muteItem.Text = (menuCh < st.VolMuted.Length && st.VolMuted[menuCh] ? "Unmute " : "Mute ") + Sonar.Names[menuCh];
+            SetForegroundWindow(Handle);   // so that the menu closes on a click elsewhere
+            menu.Show(Cursor.Position);
+        }
+    }
+    protected override void OnMouseDoubleClick(MouseEventArgs e) { base.OnMouseDoubleClick(e); if (e.Button == MouseButtons.Left) { dragging = false; a.OpenWindow(0); } }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        int W = mainW, y = Rings ? 6 : 4;
+        if (HasAudio) PaintAudio(g);
+        if (!cfg.WidgetMode && shown.Count == 0 && HasAudio) return;
+        if (!cfg.WidgetMode && shown.Count == 0) { Ui.Text(g, "Nothing to show", Ui.F9, Ui.Dim, Pad, (ClientSize.Height - Ui.Measure(g, "X", Ui.F9).Height) / 2); return; }
+        if (cfg.WidgetMode)
+        {
+            Size ms = Ui.Measure(g, "Mode", Ui.F9);
+            int ty = y + (HeadH - ms.Height) / 2;
+            Ui.Text(g, "Mode", Ui.F9, Ui.Dim, Pad, ty);
+            Ui.Text(g, st.ModeTitle, Ui.F9b, Color.White, Pad + ms.Width + 8, ty);
+            string note = ModeNote();
+            if (note.Length > 0) { Size ns = Ui.Measure(g, note, Ui.F85); Ui.Text(g, note, Ui.F85, Ui.Dim, W - Pad - ns.Width, y + (HeadH - ns.Height) / 2); }
+            y += HeadH + 1;
+            if (shown.Count > 0) using (var line = new Pen(Color.FromArgb(44, 46, 54))) g.DrawLine(line, Pad, y, W - Pad - 1, y);
+            y += 4;
+        }
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        if (Rings) PaintRings(g, W, y); else PaintRows(g, W, y);
+    }
+
+    // To the right of the devices, a row each: the ChatMix dial as a mark on a line from game to chat (amber when it is off centre),
+    // then Sonar's levels. The level the wheel is changing is lit and has a knob.
+    void PaintAudio(Graphics g)
+    {
+        int x0 = mainW + AudGap, right = x0 + AudW, top = AudioTop();
+        Color soft = Color.FromArgb(225, 225, 230), blue = Color.FromArgb(100, 160, 240);
+        using (var line = new Pen(Color.FromArgb(44, 46, 54))) g.DrawLine(line, mainW - 1, 8, mainW - 1, ClientSize.Height - 9);
+        const TextFormatFlags Cut = TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
+        if (cfg.WidgetMode)
+        {
+            Size hs = Ui.Measure(g, "Audio", Ui.F9); int hy = Rings ? 6 : 4;
+            Ui.Text(g, "Audio", Ui.F9, Ui.Dim, x0, hy + (HeadH - hs.Height) / 2);
+            if (audio.Count > 0) using (var line = new Pen(Color.FromArgb(44, 46, 54))) g.DrawLine(line, x0, hy + HeadH + 1, right - 1, hy + HeadH + 1);   // as under the mode
+            if (headOut) TextRenderer.DrawText(g, st.Output, Ui.F9b, new Rectangle(x0 + hs.Width + 8, hy + (HeadH - hs.Height) / 2, AudW - hs.Width - 8, hs.Height + 2), Color.White, Cut);   // on the mode's line, as the mode's name is
+        }
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        for (int i = 0; i < audio.Count; i++)
+        {
+            int rowY = top + i * RowH, mid = rowY + RowH / 2, ch = audio[i] - 1;
+            if (ch == 20)
+            {
+                Size os = Ui.Measure(g, "Audio", Ui.F9);
+                Ui.Text(g, "Audio", Ui.F9, Ui.Dim, x0, mid - os.Height / 2);
+                TextRenderer.DrawText(g, st.Output, Ui.F9b, new Rectangle(x0 + os.Width + 8, mid - os.Height / 2, AudW - os.Width - 8, os.Height + 2), Color.White, Cut);
+                continue;
+            }
+            if (ch == 19) { Ui.Text(g, "SteelSeries GG is not running", Ui.F9, Ui.Amber, x0, mid - Ui.Measure(g, "X", Ui.F9).Height / 2); continue; }
+            var bar = new Rectangle(right - 40 - 56, mid - 2, 56, 4);
+            string name, val; Color nameC = Color.White, valC = soft;
+            if (ch == armed && ch >= 0) using (GraphicsPath gp = Ui.RoundRect(new Rectangle(x0 - 6, rowY + 1, AudW + 12, RowH - 2), 4)) using (var b = new SolidBrush(Color.FromArgb(46, 48, 57))) g.FillPath(b, gp);
+            using (GraphicsPath gp = Ui.RoundRect(bar, 2)) using (var track = new SolidBrush(Color.FromArgb(52, 54, 63))) g.FillPath(track, gp);
+            if (ch < 0)
+            {
+                double pos = 0.5 + (st.MixChat - st.MixGame) / 200.0;   // 0 = all game, 1 = all chat
+                bool even = Math.Abs(pos - 0.5) <= 0.03;
+                name = "ChatMix"; val = even ? "" : pos < 0.5 ? "Game" : "Chat";
+                if (st.MixGame < 0) { val = "Off"; nameC = valC = Ui.Dim; } else if (!even) nameC = valC = Ui.Amber; else valC = Ui.Dim;
+                g.SmoothingMode = SmoothingMode.None;
+                using (var tick = new SolidBrush(Ui.Edge)) g.FillRectangle(tick, bar.X + bar.Width / 2, mid - 4, 1, 8);
+                if (st.MixGame >= 0) using (var mark = new SolidBrush(even ? Color.White : Ui.Amber)) g.FillRectangle(mark, bar.X + (int)Math.Round(pos * (bar.Width - 3)), mid - 5, 3, 10);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+            }
+            else
+            {
+                bool muted = ch < st.VolMuted.Length && st.VolMuted[ch]; int pct = st.Vol[ch];
+                name = Sonar.Names[ch]; val = muted ? "Muted" : pct + "%";
+                bool off = st.MixOff && ch < 6;   // Sonar's level, with the headset off
+                if (muted || off) { nameC = Ui.Dim; valC = Ui.Dim; }
+                int fillW = pct <= 0 ? 0 : Math.Max(4, bar.Width * pct / 100);
+                if (fillW > 0) using (GraphicsPath gp = Ui.RoundRect(new Rectangle(bar.X, bar.Y, fillW, bar.Height), 2)) using (var fill = new SolidBrush(muted || off ? Color.FromArgb(96, 100, 112) : blue)) g.FillPath(fill, gp);
+                if (ch == armed) g.FillEllipse(Brushes.White, bar.X + Math.Max(0, Math.Min(bar.Width - 8, fillW - 4)), mid - 4, 8, 8);
+            }
+            Ui.Text(g, name, Ui.F9, nameC, x0, mid - Ui.Measure(g, name, Ui.F9).Height / 2);
+            Size vs = Ui.Measure(g, val, Ui.F9);
+            Ui.Text(g, val, Ui.F9, valC, right - vs.Width, mid - vs.Height / 2);
+        }
+        g.SmoothingMode = SmoothingMode.None;
+    }
+
+    // As in the tray panel: name, details, a slim bar and the percentage.
+    void PaintRows(Graphics g, int W, int top)
+    {
+        for (int i = 0; i < shown.Count; i++)
+        {
+            DeviceInfo d = shown[i]; int rowY = top + i * RowH, mid = rowY + RowH / 2, right = W - Pad;
+            bool known = Known(d);
+            Size nameSize = Ui.Measure(g, d.Title, Ui.F9);
+            Ui.Text(g, d.Title, Ui.F9, Color.White, Pad, mid - nameSize.Height / 2);
+            string sub = Detail(d, false);
+            int subX = Pad + nameSize.Width + 8, subRight = known ? right - 40 - 40 - 10 : right;
+            if (sub.Length > 0 && subRight > subX) TextRenderer.DrawText(g, sub, Ui.F85, new Rectangle(subX, rowY, subRight - subX, RowH), d.StateKind == 3 ? Ui.Amber : Ui.Dim, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
+            if (!known) continue;
+            string pct = d.Percent + "%";
+            Size ps = Ui.Measure(g, pct, Ui.F9);
+            Ui.Text(g, pct, Ui.F9, d.Grey ? Ui.Dim : d.Percent <= 20 ? Hub.LevelColor(d.Percent, false) : Color.FromArgb(225, 225, 230), right - ps.Width, mid - ps.Height / 2);
+            var bar = new Rectangle(right - 40 - 40, mid - 2, 40, 4);
+            int fillW = Math.Max(4, bar.Width * d.Percent / 100);
+            using (GraphicsPath gp = Ui.RoundRect(bar, 2)) using (var track = new SolidBrush(Color.FromArgb(52, 54, 63))) g.FillPath(track, gp);
+            using (GraphicsPath gp = Ui.RoundRect(new Rectangle(bar.X, bar.Y, fillW, bar.Height), 2)) using (var fill = new SolidBrush(Hub.LevelColor(d.Percent, d.Grey))) g.FillPath(fill, gp);
+            if (d.Charging) using (GraphicsPath gp = Ui.RoundRect(new Rectangle(Math.Min(bar.X + fillW - 2, bar.Right - 6), bar.Y, 6, bar.Height), 2)) g.FillPath(Brushes.White, gp);
+        }
+    }
+
+    // A ring per device, as on the Devices page: the level in its colour with the figure inside, a white cap while charging,
+    // then the name and one detail under it.
+    void PaintRings(Graphics g, int W, int top)
+    {
+        const float Thick = 5f, Cap = 20f;
+        const TextFormatFlags Centre = TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
+        int x = (W - shown.Count * tileW - Math.Max(0, shown.Count - 1) * TileGap) / 2;
+        foreach (DeviceInfo d in shown)
+        {
+            bool known = Known(d);
+            var arc = new RectangleF(x + (tileW - Ring) / 2 + Thick / 2, top + 4 + Thick / 2, Ring - Thick, Ring - Thick);
+            using (var track = new Pen(Ui.Edge, Thick)) g.DrawEllipse(track, arc);
+            if (known)
+            {
+                float sweep = Math.Max(8f, 360f * d.Percent / 100f);
+                using (var pen = new Pen(Hub.LevelColor(d.Percent, d.Grey), Thick)) g.DrawArc(pen, arc, -90f, sweep);
+                if (d.Charging) using (var cap = new Pen(Color.White, Thick)) g.DrawArc(cap, arc, -90f + Math.Min(sweep, 360f - Cap) - 2f, Cap + 2f);
+            }
+            string text = known ? d.Percent + "%" : "–";
+            Size sz = Ui.Measure(g, text, Ui.F9b);
+            Color figure = !known || d.Grey ? Ui.Dim : d.Percent <= 20 ? Hub.LevelColor(d.Percent, false) : Color.White;
+            Ui.Text(g, text, Ui.F9b, figure, x + (tileW - sz.Width) / 2 + 1, top + 4 + (Ring - sz.Height) / 2);
+            int ty = top + 4 + Ring + 4;
+            TextRenderer.DrawText(g, d.Title, Ui.F9, new Rectangle(x, ty, tileW, 17), Color.White, Centre);
+            TextRenderer.DrawText(g, Detail(d, true), Ui.F85, new Rectangle(x, ty + 17, tileW, 16), Ui.Dim, Centre);
+            x += tileW + TileGap;
+        }
     }
 }
 
@@ -559,7 +1327,30 @@ class HubStatus
 {
     public int CurMode = -1;
     public string ModeTitle = "?", Why = "";
-    public bool Paused;
+    public string Game = "";          // the listed game holding the mode, "" when none is
+    public bool Paused, WidgetOn;
+    public int MixGame = -1, MixChat = -1;                             // the headset's ChatMix dial: game and chat level, each 0-100, both 100 at its centre; -1 = not known
+    public string OutputFull = "";                                     // the output device's name in Windows, "" when not known
+    public HubStatus Copy() { return (HubStatus)MemberwiseClone(); }   // shallow
+    public string Output = "";                                         // the device the sound comes out of, "" when not known or not wanted
+    // The audio rows to show, in the order set: 0 = the ChatMix dial, 1-7 = a level (Sonar.Names order, plus one). Only what there is a reading for.
+    public static void AudioRows(Config c, HubStatus s, List<int> rows)
+    {
+        foreach (int bit in c.AudioOrderFor(s.OutputFull))
+        {
+            if (bit == 0) { if ((s.MixGame >= 0 && s.MixChat >= 0) || s.MixOff) rows.Add(0); continue; }
+            int level = bit == 8 ? 6 : bit - 1;
+            if (level < s.Vol.Length && s.Vol[level] >= 0) rows.Add(level + 1);
+        }
+    }
+    // Whether Sonar's levels are wanted just now, so that it is worth saying when GG is not running.
+    public static bool WantsSonar(Config c, HubStatus s) { return (c.AudioMaskFor(s.OutputFull) & 0x7E) != 0; }
+    public bool MixOff;                                                // there is a headset, and it is switched off: its dial and Sonar's levels are shown greyed
+    public bool GgDown;                                                // SteelSeries GG is not among the running programs
+    // Whether to say that GG is not running: it is not, and Sonar is used somewhere; or Sonar is wanted just now and does not answer.
+    public static bool GgNote(Config c, HubStatus s) { return c.NoteGg && ((s.GgDown && c.UsesSonar()) || (s.SonarDown && WantsSonar(c, s))); }
+    public bool SonarDown;                                             // Sonar did not answer when last asked: GG is not running
+    public int[] Vol = new int[0]; public bool[] VolMuted = new bool[0];   // the levels in Sonar.Names order (Sonar's channels, then Windows' volume): percent (-1 = not known) and muted
     public double PulseSeconds = 3;
     public string[] ModeNames = new string[0];
     public DeviceInfo[] Devices = new DeviceInfo[0];
@@ -568,12 +1359,20 @@ class HubStatus
 // What the window and the tray panel can ask the tray app to do.
 class HubActions
 {
-    public Action<int> OpenWindow;              // page: 0 devices, 1 games, 2 modes, 3 settings
+    public Action<int> OpenWindow;              // page: 0 devices, 1 games, 2 modes, 3 widget, 4 settings
     public Action Exit;
     public string ConfigPath;
     public Func<Config> Cfg;
     public Action<int> SetMode;                 // mode index
     public Action TogglePause;
+    public Action ToggleWidget;                 // shows or hides the status widget
+    public Action ToggleWidgetLock;             // locks the status widget where it is, or frees it
+    public Action ToggleWidgetSnap;             // turns its snapping to edges on or off
+    public Action ToggleWidgetTop;              // keeps it above other windows, or no longer
+    public Action<int, int> SetVolume;          // level (Sonar.Names order: Sonar's channels, then Windows' volume), percent
+    public Action<int> ToggleMute;              // Sonar channel
+    public Func<List<Tuple<string, string, bool>>> OutputDevices;   // Windows' output devices: id, what to call it, whether it is the default one
+    public Action<string> SetOutput;            // makes the device with that id the default one
     public Action<string, int> SetGame;         // program name, mode number (1 = first mode; 0 removes the game)
     public Func<List<string>> RunningPrograms;  // windowed programs that could be added as games
     public Func<bool> CanLock, CanLight, GetAutoStart;
@@ -588,12 +1387,12 @@ class HubActions
 class MainWindow : Form
 {
     public const int W = Ui.RowW + 24, NavH = 46, PageH = 668;
-    static readonly string[] PageNames = { "Devices", "Games", "Modes", "Settings" };
+    static readonly string[] PageNames = { "Devices", "Games", "Modes", "Widget", "Settings" };
 
     Panel nav = new Panel();
-    Button[] navButtons = new Button[4];
-    Control[] pages = new Control[4];
-    HomePage home; GamesPage games; SettingsPage modesPage, settings;
+    Button[] navButtons = new Button[PageNames.Length];
+    Control[] pages = new Control[PageNames.Length];
+    HomePage home; GamesPage games; SettingsPage modesPage, widgetPage, settings;
     int page = -1;
 
     public MainWindow(HubActions a, HubStatus status, int startPage)
@@ -624,14 +1423,30 @@ class MainWindow : Form
         pages[0] = home = new HomePage(a);
         pages[1] = games = new GamesPage(a);
         // Saving one of these two rebuilds the other from the file: the Settings page lists the modes by name.
-        pages[2] = modesPage = new SettingsPage(a, true, delegate { ConfigChanged(false); settings.Rebuild(); });
-        pages[3] = settings = new SettingsPage(a, false, delegate { ConfigChanged(false); modesPage.Rebuild(); });
+        pages[2] = modesPage = new SettingsPage(a, 1, delegate { ConfigChanged(false); settings.Rebuild(); });
+        pages[3] = widgetPage = new SettingsPage(a, 2, delegate { ConfigChanged(false); });
+        pages[4] = settings = new SettingsPage(a, 0, delegate { ConfigChanged(false); modesPage.Rebuild(); });
         foreach (Control p in pages) { p.SetBounds(0, NavH, W, pageH); p.Visible = false; Controls.Add(p); }
         SetStatus(status);
         ShowPage(startPage);
     }
 
     static Rectangle WorkArea() { return Screen.FromPoint(Cursor.Position).WorkingArea; }
+
+    // Closed with changes not saved: ask whether to save them, drop them, or stay.
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        base.OnFormClosing(e);
+        if (e.CloseReason != CloseReason.UserClosing) return;
+        var unsaved = new List<int>();
+        foreach (int i in new int[] { 4, 3, 2 }) if (((SettingsPage)pages[i]).Dirty) unsaved.Add(i);   // Settings before Modes: saving the modes carries the default mode over to a new name
+        if (unsaved.Count == 0) return;
+        string names = string.Join(" and ", unsaved.ConvertAll(delegate(int i) { return PageNames[i]; }).ToArray());
+        int answer = Ui.Ask(this, "Unsaved changes", "The " + names + (unsaved.Count == 1 ? " page has" : " pages have") + " changes that are not saved.", "Save and close", "Discard", "Cancel");
+        if (answer == 1) return;
+        if (answer != 0) { e.Cancel = true; return; }
+        foreach (int i in unsaved) if (!((SettingsPage)pages[i]).SaveNow(true)) { e.Cancel = true; ShowPage(i); return; }   // an entry needs fixing: stay, on that page
+    }
 
     protected override void OnLoad(EventArgs e)
     {
@@ -651,7 +1466,7 @@ class MainWindow : Form
         nav.Invalidate();
     }
 
-    public void SetStatus(HubStatus s) { home.SetStatus(s); }
+    public void SetStatus(HubStatus s) { home.SetStatus(s); if (widgetPage != null) widgetPage.SetStatus(s); }
 
     // The settings file changed (a game added from the tray menu, settings saved or reloaded). Deferred, because the
     // change may have come from one of the controls that is about to be rebuilt.
@@ -662,7 +1477,7 @@ class MainWindow : Form
         {
             if (IsDisposed) return;
             if (page == 1) games.Reload();
-            if (settingsToo) { modesPage.Rebuild(); settings.Rebuild(); }
+            if (settingsToo) foreach (SettingsPage p in new SettingsPage[] { modesPage, widgetPage, settings }) { if (p.Dirty) p.SyncToggles(); else p.Rebuild(); }   // a page with changes not yet saved keeps them
         });
     }
 }
@@ -822,7 +1637,8 @@ class GamesPage : Panel
         AutoScrollPosition = new Point(0, 0);
         Ui.ClearAndDispose(this);
         var rows = new List<Control>();
-        rows.Add(Ui.Heading("Games", "While a listed program runs, its mode is switched on. If several run, the first listed wins."));
+        rows.Add(Ui.Section("Games"));
+        rows.Add(Ui.MakeRow(24, Ui.MakeLabel("While a listed program runs, its mode is on. If several run, the first listed wins.", true, Ui.F85), 16));
         if (cfg.Games.Count + cfg.LostGames.Count == 0) rows.Add(Ui.MakeRow(34, Ui.MakeLabel("No games yet.", true, Ui.F9), 16));
         else rows.Add(Ui.MakeRow(22, Ui.MakeLabel("Program", true, Ui.F85), 16, Ui.MakeLabel("Mode", true, Ui.F85), 276));
         foreach (KeyValuePair<string, int> g in cfg.Games)
@@ -903,7 +1719,9 @@ class GamesPage : Panel
 // neither needs scrolling. Each has its own Save and writes only its own part. Nothing is written until Save.
 class SettingsPage : Panel
 {
-    class ModeRow { public Panel Row; public TextBox Name; public ComboBox Kb, Mouse; public Label KbInfo, MouseInfo; public int OrigIndex = -1;
+    class ModeRow { public Panel Row; public TextBox Name; public ComboBox Kb, Mouse, Out; public Label KbInfo, MouseInfo; public int OrigIndex = -1;
+        public List<string> Outs = new List<string>();   // the output device behind each choice in Out, by its name in Windows; "" = no change
+        public string Output { get { return Out.SelectedIndex >= 0 ? Outs[Out.SelectedIndex] : ""; } }
         public ComboBox LightMode; public LightSlider Bright; public Label BrightText;
         public int Light { get { return LightMode.SelectedIndex <= 0 ? -1 : LightMode.SelectedIndex == 1 ? 0 : Bright.Value; } }
         public List<int> Slots = new List<int>();   // the mouse slot behind each choice in Mouse; 0 = don't change
@@ -911,35 +1729,45 @@ class SettingsPage : Panel
 
     HubActions a;
     Action afterSave;
-    bool modesTab;
+    int kind;   // which page this is: 0 the general settings, 1 the modes, 2 the widget
     Panel body = new Panel();
     Label status = new Label();
-    List<Control> top = new List<Control>();
+    List<Control> top = new List<Control>(), bottom = new List<Control>();   // the rows before the modes, and after them
     Panel addModeRow;
+    List<string> presentOuts = new List<string>();   // every output device there is now, hidden ones too, by name in Windows
+    List<KeyValuePair<string, string>> modeOuts = new List<KeyValuePair<string, string>>();   // the output devices a mode can set: name in Windows, what to call it
     List<ModeRow> modes = new List<ModeRow>();
     ComboBox defaultMode;
     TextBox lowBattery, overlaySec, keepAwake, pulseSec, chargedLevel;
     ComboBox overlayPos;
     static readonly string[] Corners = { "bottom-right", "bottom-center", "bottom-left", "top-right", "top-center", "top-left" };
-    CheckBox chargedNotice, autoStart;
+    CheckBox chargedNotice, autoStart, noteGg, noteGhub;
+    ComboBox widgetLayout; TextBox widgetOpacity; Pill widgetHide, widgetLock, widgetSnap, widgetTop;
+    // The audio side as the page has it, saved or not: the list for devices without one of their own, and each device's own list.
+    ToggleSwitch widgetOn;
+    ComboBox audFor; Pill audOwn; List<string> audForNames = new List<string>(); string audShown = ""; bool audLoading, audOutput, audPicked;   // audPicked: a device was chosen there by hand, so stay on it
+    int audMask, audAbsent; List<int> audOrder = new List<int>();   // audAbsent: the bits of Sonar channels that GG does not have just now
+    Dictionary<string, KeyValuePair<int, List<int>>> audBy = new Dictionary<string, KeyValuePair<int, List<int>>>(Config.DeviceNames);
+    Pill[] widgetDet = new Pill[3];
+    OrderList devList, audList;   // the widget's two sides, a line per row: the mode line (key -1) and the devices, the output device (7) and the audio
+    Panel preview; Bitmap previewShot; StatusWidget previewWidget; HubStatus previewStatus = new HubStatus();
+    List<KeyValuePair<string, TextBox>> outNames = new List<KeyValuePair<string, TextBox>>();   // an output device's name in Windows, and the box for what to call it
+    Dictionary<string, Pill> outListed = new Dictionary<string, Pill>(Config.DeviceNames);   // by device: whether the widget's menu lists it
+    List<Panel> outRows = new List<Panel>();   // the rows of those boxes, in the order shown, which is the order saved
+    List<KeyValuePair<string, string>> otherOutNames = new List<KeyValuePair<string, string>>();   // names set for devices that are not there now: kept
     TextBox[] kbNames = new TextBox[3];
     CheckBox[] winLock = new CheckBox[3];
     bool autoStartWas;
 
-    public SettingsPage(HubActions a, bool modesTab, Action afterSave)
+    public SettingsPage(HubActions a, int kind, Action afterSave)
     {
-        this.a = a; this.modesTab = modesTab; this.afterSave = afterSave; BackColor = Ui.Bg;
-        var footer = new Panel(); footer.Dock = DockStyle.Bottom; footer.Height = 80; footer.BackColor = Ui.Bg;
+        this.a = a; this.kind = kind; this.afterSave = afterSave; BackColor = Ui.Bg;
+        var footer = new Panel(); footer.Dock = DockStyle.Bottom; footer.Height = 46; footer.BackColor = Ui.Bg;
         footer.Paint += delegate(object s, PaintEventArgs e) { using (var p = new Pen(Ui.Hover)) e.Graphics.DrawLine(p, 0, 0, footer.Width, 0); };
-        status.AutoSize = false; status.SetBounds(16, 8, 492, 22); status.TextAlign = ContentAlignment.MiddleLeft; status.ForeColor = Ui.Dim;
+        status.AutoSize = false; status.SetBounds(16, 12, 380, 22); status.TextAlign = ContentAlignment.MiddleLeft; status.ForeColor = Ui.Dim;
         status.Text = "Nothing changes until you save.";
-        Button openIni = Ui.MakeButton("Open config.ini", 120, false); openIni.Location = new Point(16, 38);
-        openIni.Click += delegate { System.Diagnostics.Process.Start("notepad.exe", "\"" + a.ConfigPath + "\""); };
-        // For edits made in the file by hand: put them into effect and show them here.
-        Button reload = Ui.MakeButton("Reload from file", 130, false); reload.Location = new Point(144, 38);
-        reload.Click += delegate { a.SettingsSaved(); Rebuild(); afterSave(); ShowStatus("Reloaded from config.ini", false); };
-        Button save = Ui.MakeButton("Save", 100, true); save.Location = new Point(408, 38); save.Click += delegate { Save(); };
-        footer.Controls.AddRange(new Control[] { status, openIni, reload, save });
+        Button save = Ui.MakeButton("Save", 100, true); save.Location = new Point(408, 8); save.Click += delegate { SaveNow(false); };
+        footer.Controls.AddRange(new Control[] { status, save });
         body.Dock = DockStyle.Fill; body.AutoScroll = true; body.BackColor = Ui.Bg; Ui.DarkScroll(body);
         Controls.Add(footer); Controls.Add(body); body.BringToFront();
         Rebuild();
@@ -951,111 +1779,418 @@ class SettingsPage : Panel
         body.SuspendLayout();
         body.AutoScrollPosition = new Point(0, 0);
         Ui.ClearAndDispose(body);
-        top.Clear(); modes.Clear(); addModeRow = null;
+        top.Clear(); bottom.Clear(); modes.Clear(); addModeRow = null; preview = null;
         Config c = Config.Load(a.ConfigPath);
-        if (modesTab) BuildModes(c); else BuildGeneral(c);
+        if (kind == 1) BuildModes(c); else if (kind == 2) BuildWidget(c); else BuildGeneral(c);
         body.ResumeLayout();
         Restack();
+        UpdatePreview();
+        clean = Snapshot();
     }
 
-    Panel SettingRow(string label, Control field) { return Ui.MakeRow(34, Ui.MakeLabel(label, false, Ui.F9), 16, field, 340); }
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { if (previewWidget != null) previewWidget.Dispose(); if (previewShot != null) previewShot.Dispose(); }
+        base.Dispose(disposing);
+    }
+
+    // A label with its field, and what the number in the field counts in after it.
+    Panel SettingRow(string label, Control field) { return Ui.MakeRow(32, Ui.MakeLabel(label, false, Ui.F9), 16, field, 300); }
+    Panel UnitRow(string label, Control field, string unit) { int after = 300 + field.Width + 8; return Ui.MakeRow(32, Ui.MakeLabel(label, false, Ui.F9), 16, field, 300, Ui.MakeLabel(unit, true, Ui.F85), after); }
 
     void BuildGeneral(Config c)
     {
         autoStartWas = a.GetAutoStart();
-        top.Add(Ui.Heading("Switching", null));
-        defaultMode = Ui.MakeCombo(150);
+        top.Add(Ui.Section("Switching"));
+        defaultMode = Ui.MakeCombo(180);
         defaultMode.Items.Add("Leave devices as they are");
         foreach (Mode m in c.Modes) defaultMode.Items.Add(m.Name);
         defaultMode.SelectedIndex = c.DefaultMode + 1;
-        top.Add(SettingRow("Mode when no listed game is running", defaultMode));
-        overlaySec = Ui.MakeText(Num(c.OverlaySeconds), 150);
-        top.Add(SettingRow("Mode switch note on screen (seconds, 0 = off)", overlaySec));
-        overlayPos = Ui.MakeCombo(150);
+        top.Add(SettingRow("Mode when no game is running", defaultMode));
+        keepAwake = Ui.MakeText(Num(c.KeepAwakeMinutes), 60);
+        top.Add(UnitRow("Keep keyboard awake in games", keepAwake, "minutes  (0 = off)"));
+
+        top.Add(Ui.Section("On-screen notes"));
+        overlaySec = Ui.MakeText(Num(c.OverlaySeconds), 60);
+        top.Add(UnitRow("Show a mode switch for", overlaySec, "seconds  (0 = off)"));
+        overlayPos = Ui.MakeCombo(180);
         foreach (string corner in Corners) overlayPos.Items.Add(char.ToUpper(corner[0]) + corner.Substring(1).Replace("-", " "));
         overlayPos.SelectedIndex = Math.Max(0, Array.IndexOf(Corners, c.OverlayPosition));
-        top.Add(SettingRow("Where notes appear", overlayPos));
-        keepAwake = Ui.MakeText(Num(c.KeepAwakeMinutes), 150);
-        top.Add(SettingRow("Keep keyboard awake in games (minutes, 0 = off)", keepAwake));
+        top.Add(SettingRow("Position", overlayPos));
 
-        top.Add(Ui.Heading("Battery", null));
-        lowBattery = Ui.MakeText(string.Join(", ", c.LowBattery.ConvertAll(delegate(int n) { return n.ToString(); }).ToArray()), 150);
-        top.Add(SettingRow("Low-battery warnings at (%, comma separated)", lowBattery));
-        chargedLevel = Ui.MakeText(c.ChargedLevel.ToString(), 150);
-        top.Add(SettingRow("Charged at (%, 100 = when charging finishes)", chargedLevel));
-        chargedNotice = Ui.MakeCheck("Show a note when a charging device is charged", c.ChargedNotice);
-        top.Add(Ui.MakeRow(30, chargedNotice, 18));
-        pulseSec = Ui.MakeText(Num(c.ChargePulseSeconds), 150);
-        top.Add(SettingRow("Charging pulse cycle (seconds, 0 = steady)", pulseSec));
+        top.Add(Ui.Section("Battery"));
+        lowBattery = Ui.MakeText(string.Join(", ", c.LowBattery.ConvertAll(delegate(int n) { return n.ToString(); }).ToArray()), 60);
+        top.Add(UnitRow("Warn when low at", lowBattery, "%  (several: 20, 10)"));
+        chargedNotice = Ui.MakeCheck("Note when charged to", c.ChargedNotice);
+        chargedLevel = Ui.MakeText(c.ChargedLevel.ToString(), 60);
+        top.Add(Ui.MakeRow(32, chargedNotice, 18, chargedLevel, 300, Ui.MakeLabel("%  (100 = when full)", true, Ui.F85), 368));
+        pulseSec = Ui.MakeText(Num(c.ChargePulseSeconds), 60);
+        top.Add(UnitRow("Charging pulse on the tray icon", pulseSec, "seconds  (0 = steady)"));
 
-        top.Add(Ui.Heading("Startup", null));
+        top.Add(Ui.Section("Reminders in the widget and the tray panel"));
+        noteGg = Ui.MakeCheck("When SteelSeries GG is not running", c.NoteGg); noteGhub = Ui.MakeCheck("When Logitech G HUB is running", c.NoteGhub);
+        top.Add(Ui.MakeRow(30, noteGg, 18, noteGhub, 262));
+
+        top.Add(Ui.Section("Startup and file"));
         autoStart = Ui.MakeCheck("Start with Windows", autoStartWas);
-        top.Add(Ui.MakeRow(30, autoStart, 18));
+        Button openIni = Ui.MakeButton("Open config.ini", 120, false);
+        openIni.Click += delegate { System.Diagnostics.Process.Start("notepad.exe", "\"" + a.ConfigPath + "\""); };
+        // For edits made in the file by hand: put them into effect and show them here. Deferred, as it rebuilds the page the button is on.
+        Button reload = Ui.MakeButton("Reload from file", 130, false);
+        reload.Click += delegate { BeginInvoke((MethodInvoker)delegate { a.SettingsSaved(); Rebuild(); afterSave(); ShowStatus("Reloaded from config.ini", false); }); };
+        top.Add(Ui.MakeRow(44, autoStart, 18, openIni, 228, reload, 356));
+    }
+
+    // A card for one side of the widget: a title, the list of that side's rows and, beside the title, a hint or a control.
+    Panel MakeCard(string title, OrderList list, int height, Control beside)
+    {
+        var p = new Panel(); p.Size = new Size(229, height); p.BackColor = Ui.Card;
+        using (GraphicsPath gp = Ui.RoundRect(new Rectangle(0, 0, p.Width, p.Height), 6)) p.Region = new Region(gp);
+        Label t = Ui.MakeLabel(title, false, Ui.F9b); t.Location = new Point(10, 8);
+        if (beside == null) { Label hint = Ui.MakeLabel("drag to reorder", true, Ui.F85); hint.ForeColor = Color.FromArgb(120, 122, 134); beside = hint; hint.Location = new Point(p.Width - 10 - hint.PreferredWidth, 9); }
+        else beside.Location = new Point(p.Width - 8 - beside.Width, 5);
+        list.SetBounds(6, 32, p.Width - 12, list.Height);
+        list.Changed += delegate { UpdatePreview(); };
+        p.Controls.AddRange(new Control[] { t, beside, list });
+        return p;
+    }
+
+    static string OutNameSaved(string device, Config c)
+    {
+        foreach (KeyValuePair<string, string> n in c.OutputNames) if (Config.SameOut(n.Key, device)) return n.Value;
+        return Config.ShortOutput(device);
+    }
+
+    // What an output device is called: the name set for it (on this page if it is listed, else in the settings), or its short name.
+    string OutName(string device, Config c)
+    {
+        foreach (KeyValuePair<string, TextBox> n in outNames) if (n.Key == device && n.Value.Text.Trim().Length > 0) return n.Value.Text.Trim();
+        foreach (KeyValuePair<string, string> n in c.OutputNames) if (Config.SameOut(n.Key, device)) return n.Value;
+        return Config.ShortOutput(device);
+    }
+
+    // Fills the audio list for the output device chosen above it: its own list if it has one, else the list of all the others, which
+    // cannot be changed from there.
+    void LoadAudio()
+    {
+        string dev = audForNames[Math.Max(0, audFor.SelectedIndex)]; audShown = dev;
+        KeyValuePair<int, List<int>> own; bool has = audBy.TryGetValue(dev, out own);
+        var set = new Config(); set.WidgetAudio = has ? own.Key : audMask; set.WidgetAudioOrder = has ? own.Value : audOrder;
+        List<int> order = set.AudioOrder();
+        foreach (int b in new int[] { 0, 8, 2, 3, 1, 4, 5, 6 }) if (!order.Contains(b)) order.Add(b);   // what is off follows what is on
+        string[] names = { "ChatMix dial", "Sonar: Master", "Sonar: Game", "Sonar: Chat", "Sonar: Mic", "Sonar: Media", "Sonar: Aux", "", "Windows volume" };
+        audList.Items.Clear();
+        audList.Add(7, "Output device's name", audOutput, true);
+        foreach (int b in order) if ((audAbsent >> b & 1) == 0 || (set.WidgetAudio >> b & 1) != 0) audList.Add(b, names[b], (set.WidgetAudio >> b & 1) != 0, false);
+        audList.Enabled = dev.Length == 0 || has; audList.Invalidate();
+        bool was = audLoading; audLoading = true; audOwn.Visible = dev.Length > 0; audOwn.Checked = has; audLoading = was;
+    }
+
+    // Takes the audio list as it stands into what the page holds for the device it is showing.
+    void StoreAudio()
+    {
+        if (!audList.Enabled) return;
+        int mask = 0; var order = new List<int>();
+        foreach (OrderList.Item it in audList.Items)
+        {
+            if (it.Key == 7) audOutput = it.On;
+            else if (it.On) { mask |= 1 << it.Key; order.Add(it.Key); }
+        }
+        if (audShown.Length == 0) { audMask = mask; audOrder = order; }
+        else audBy[audShown] = new KeyValuePair<int, List<int>>(mask, order);
+    }
+
+    void BuildWidget(Config c)
+    {
+        // On or off at once, as from the tray panel; the rest of the page waits for Save.
+        widgetOn = new ToggleSwitch(); widgetOn.BackColor = Ui.Bg; widgetOn.Size = new Size(30, 16); widgetOn.Checked = c.Widget;
+        widgetOn.Click += delegate { a.ToggleWidget(); };
+        Label onLabel = Ui.MakeLabel("Show the widget", false, Ui.F9), previewLabel = Ui.MakeLabel("Preview, with the settings below as they are now", true, Ui.F85);
+        previewLabel.ForeColor = Color.FromArgb(130, 132, 144);
+        top.Add(Ui.MakeRow(28, onLabel, 16, widgetOn, 16 + onLabel.PreferredWidth + 10, previewLabel, 484 - previewLabel.PreferredWidth));
+        // What the widget would look like with what is set below, before it is saved.
+        preview = new Panel(); preview.Size = new Size(Ui.RowW, 102); preview.BackColor = Ui.Bg;
+        preview.Paint += delegate(object s, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias;
+            var area = new Rectangle(16, 2, Ui.RowW - 32, 98);
+            using (GraphicsPath gp = Ui.RoundRect(area, 6)) using (var b = new SolidBrush(Color.FromArgb(14, 14, 17))) g.FillPath(b, gp);
+            if (previewShot == null) return;
+            double k = Math.Min(1.0, Math.Min((area.Width - 16) / (double)previewShot.Width, area.Height / (double)previewShot.Height));
+            int w = (int)(previewShot.Width * k), h = (int)(previewShot.Height * k);
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.DrawImage(previewShot, area.X + (area.Width - w) / 2, area.Y + (area.Height - h) / 2, w, h);
+        };
+        top.Add(preview);
+
+        devList = new OrderList(); devList.Add(-1, "Mode line", c.WidgetMode, true);
+        string[] devNames = { "Keyboard", "Mouse", "Headset" };
+        List<int> devOrder = c.DeviceOrder();
+        for (int i = 0; i < 3; i++) if (!devOrder.Contains(i)) devOrder.Add(i);   // what is off follows what is on
+        foreach (int i in devOrder) devList.Add(i, devNames[i], (c.WidgetDevices >> i & 1) != 0, false);
+        // The audio side: one list for output devices in general, and a list of its own for any device that should differ.
+        audMask = c.WidgetAudio & ~128; audOutput = (c.WidgetAudio & 128) != 0; audOrder = new List<int>(c.WidgetAudioOrder);
+        audBy.Clear();
+        foreach (KeyValuePair<string, KeyValuePair<int, List<int>>> own in c.AudioBy) audBy[own.Key] = new KeyValuePair<int, List<int>>(own.Value.Key, new List<int>(own.Value.Value));
+        var there = AudioOut.Devices(); c.SortOutputs(there);
+        // Sonar's Media and Aux channels exist only once they are added in GG, and each then has an output device of its own in Windows.
+        // Without that device the channel is left off the list, unless it is switched on here (so that it can be switched off).
+        audAbsent = 0;
+        if (!there.Exists(delegate(KeyValuePair<string, string> d) { return d.Value.StartsWith("SteelSeries Sonar - Media"); })) audAbsent |= 1 << 5;
+        if (!there.Exists(delegate(KeyValuePair<string, string> d) { return d.Value.StartsWith("SteelSeries Sonar - Aux"); })) audAbsent |= 1 << 6;
+        audForNames.Clear(); audForNames.Add("");
+        foreach (KeyValuePair<string, string> d in there) if (!audForNames.Contains(d.Value) && (!c.IsHidden(d.Value) || audBy.ContainsKey(d.Value))) audForNames.Add(d.Value);
+        foreach (string known in audBy.Keys) if (!audForNames.Exists(delegate(string n) { return Config.SameOut(n, known); })) audForNames.Add(known);
+        audFor = Ui.MakeCombo(146);
+        foreach (string n in audForNames) audFor.Items.Add(n.Length == 0 ? "All other devices" : OutNameSaved(n, c));
+        audList = new OrderList(); audList.Tag = audFor.Tag = "nosnap";
+        int inUseBits = audMask; foreach (KeyValuePair<int, List<int>> own in audBy.Values) inUseBits |= own.Key;
+        int lines = 9; for (int b = 5; b <= 6; b++) if ((audAbsent >> b & 1) != 0 && (inUseBits >> b & 1) == 0) lines--;
+        for (int i = 0; i < lines; i++) audList.Add(i, "", false, false);   // as many lines as it can come to; LoadAudio fills them
+        audList.Changed += delegate { StoreAudio(); };
+
+        int cardH = Math.Max(32 + audList.Height + 31, 32 + devList.Height + 12 + 22 + 56);   // room for the audio lines, and for the devices with the pills under them
+        Panel left = MakeCard("Left side: devices", devList, cardH, null), right = MakeCard("Audio for", audList, cardH, audFor);
+        audOwn = new Pill("Own list for this device", false, Ui.Card); audOwn.Tag = "nosnap";
+        audOwn.Location = new Point(8, 32 + audList.Height + 2);
+        audOwn.CheckedChanged += delegate
+        {
+            if (audLoading) return;
+            if (audOwn.Checked) audBy[audShown] = new KeyValuePair<int, List<int>>(audMask, new List<int>(audOrder)); else audBy.Remove(audShown);
+            LoadAudio(); UpdatePreview();
+        };
+        right.Controls.Add(audOwn);
+        // Start on the device that was being looked at or, until one is chosen, the one in use: its list is on the widget now.
+        string keep = audPicked ? audShown : previewStatus.OutputFull;
+        int start = audForNames.FindIndex(delegate(string n) { return n.Length > 0 && string.Equals(n, keep, StringComparison.OrdinalIgnoreCase); });
+        audFor.SelectedIndex = Math.Max(0, start);
+        LoadAudio();
+        audFor.SelectedIndexChanged += delegate { if (!audLoading) audPicked = true; LoadAudio(); UpdatePreview(); };
+        Label after = Ui.MakeLabel("Grey text after each device's name", true, Ui.F85); after.Location = new Point(10, 32 + devList.Height + 12);
+        left.Controls.Add(after);
+        string[] detNames = { "Profile or slot", "State", "Time left" };
+        int px = 8, py = after.Top + 22;
+        for (int i = 0; i < 3; i++)
+        {
+            widgetDet[i] = new Pill(detNames[i], (c.WidgetDetails >> i & 1) != 0, Ui.Card);
+            if (px + widgetDet[i].Width > left.Width - 8) { px = 8; py += 28; }
+            widgetDet[i].Location = new Point(px, py); px += widgetDet[i].Width + 6;
+            widgetDet[i].CheckedChanged += delegate { UpdatePreview(); };
+            left.Controls.Add(widgetDet[i]);
+        }
+        var cards = new Panel(); cards.Size = new Size(Ui.RowW, cardH + 2); cards.BackColor = Ui.Bg;
+        left.Location = new Point(16, 0); right.Location = new Point(16 + left.Width + 10, 0);
+        cards.Controls.Add(left); cards.Controls.Add(right);
+        top.Add(cards);
+
+        top.Add(Ui.Section("Look and position"));
+        widgetLayout = Ui.MakeCombo(110); widgetLayout.Items.AddRange(new object[] { "Card", "Ring tiles" });
+        widgetLayout.SelectedIndex = c.WidgetLayout == "rings" ? 1 : 0;
+        widgetLayout.SelectedIndexChanged += delegate { UpdatePreview(); };
+        widgetOpacity = Ui.MakeText(c.WidgetOpacity.ToString(), 46);
+        top.Add(Ui.MakeRow(30, Ui.MakeLabel("Layout", true, Ui.F9), 16, widgetLayout, 84, Ui.MakeLabel("Opacity", true, Ui.F9), 222, widgetOpacity, 276, Ui.MakeLabel("%  (30 to 100)", true, Ui.F85), 330));
+        widgetTop = new Pill("Always on top", c.WidgetOnTop, Ui.Bg); widgetLock = new Pill("Lock", c.WidgetLock, Ui.Bg); widgetSnap = new Pill("Snap to edges", c.WidgetSnap, Ui.Bg); widgetHide = new Pill("Hide in games", c.WidgetHideInGames, Ui.Bg);
+        int px2 = 84; var posRow = new List<object> { Ui.MakeLabel("Position", true, Ui.F9), 16 };
+        foreach (Pill pill in new Pill[] { widgetTop, widgetLock, widgetSnap, widgetHide }) { posRow.Add(pill); posRow.Add(px2); px2 += pill.Width + 6; }
+        top.Add(Ui.MakeRow(30, posRow.ToArray()));
+
+        // What to call each output device: the box holds the name in use, the automatic one until another is typed.
+        top.Add(Ui.Section("Output devices: their order, whether the widget's menu lists them, and their names"));
+        outNames.Clear(); otherOutNames.Clear(); outRows.Clear(); outListed.Clear();
+        foreach (KeyValuePair<string, string> n in c.OutputNames)
+            if (!there.Exists(delegate(KeyValuePair<string, string> d) { return Config.SameOut(d.Value, n.Key); })) otherOutNames.Add(n);
+        foreach (KeyValuePair<string, string> d in there)
+        {
+            if (outNames.Exists(delegate(KeyValuePair<string, TextBox> o) { return o.Key == d.Value; })) continue;
+            KeyValuePair<string, string> set = c.OutputNames.Find(delegate(KeyValuePair<string, string> n) { return Config.SameOut(n.Key, d.Value); });
+            TextBox box = Ui.MakeText(set.Value ?? Config.ShortOutput(d.Value), 160);
+            int paren = d.Value.IndexOf(" (SteelSeries Sonar Virtual");   // Sonar's devices all end the same way: leave that off
+            string full = paren > 0 ? d.Value.Substring(0, paren) : d.Value;
+            if (full.Length > 34) full = full.Substring(0, 33) + "…";
+            var grip = new Grip();
+            Label title = Ui.MakeLabel(full, c.IsHidden(d.Value), Ui.F9);
+            var listed = new Pill("In menu", !c.IsHidden(d.Value), Ui.Bg); listed.Height = 22;
+            listed.CheckedChanged += delegate { title.ForeColor = listed.Checked ? Color.White : Ui.Dim; };
+            outListed[d.Value] = listed;
+            Panel row = Ui.MakeRow(26, grip, 14, title, 34, listed, 258, box, 332);
+            // The row is lit while its grip is held, so that it is plain which one is moving.
+            grip.MouseDown += delegate { row.BackColor = grip.BackColor = listed.BackColor = Ui.Hover; listed.Invalidate(); };
+            grip.MouseUp += delegate { row.BackColor = grip.BackColor = listed.BackColor = Ui.Bg; listed.Invalidate(); };
+            // Dragging the grip moves the row among the others, as far as the mouse has gone.
+            grip.MouseMove += delegate(object s, MouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Left) return;
+                int from = outRows.IndexOf(row), firstTop = outRows[0].Top;
+                int to = Math.Max(0, Math.Min(outRows.Count - 1, (int)Math.Floor((body.PointToClient(Cursor.Position).Y - firstTop) / 26.0)));
+                if (to == from) return;
+                KeyValuePair<string, TextBox> name = outNames[from];
+                outRows.RemoveAt(from); outRows.Insert(to, row); outNames.RemoveAt(from); outNames.Insert(to, name);
+                for (int i = 0; i < outRows.Count; i++) { outRows[i].Top = firstTop + i * 26; top.Remove(outRows[i]); }
+                top.AddRange(outRows);
+            };
+            top.Add(row); outRows.Add(row);
+            outNames.Add(new KeyValuePair<string, TextBox>(d.Value, box));
+        }
+    }
+
+    // Puts what the Widget page's controls say into c.
+    void ReadWidget(Config c)
+    {
+        c.WidgetDevices = 0; c.WidgetAudio = 0; c.WidgetDetails = 0;
+        c.WidgetDeviceOrder = new List<int>(); c.WidgetAudioOrder = new List<int>();
+        foreach (OrderList.Item it in devList.Items)
+        {
+            if (it.Key < 0) c.WidgetMode = it.On;
+            else if (it.On) { c.WidgetDevices |= 1 << it.Key; c.WidgetDeviceOrder.Add(it.Key); }
+        }
+        c.WidgetAudio = audMask | (audOutput ? 128 : 0); c.WidgetAudioOrder = new List<int>(audOrder);
+        c.AudioBy = new Dictionary<string, KeyValuePair<int, List<int>>>(Config.DeviceNames);
+        foreach (KeyValuePair<string, KeyValuePair<int, List<int>>> own in audBy) c.AudioBy[own.Key] = new KeyValuePair<int, List<int>>(own.Value.Key, new List<int>(own.Value.Value));
+        for (int i = 0; i < 3; i++) if (widgetDet[i].Checked) c.WidgetDetails |= 1 << i;
+        c.WidgetLayout = widgetLayout.SelectedIndex == 1 ? "rings" : "card";
+    }
+
+    // Draws the preview again: a widget of its own, never shown, set as the page says and with the readings of the moment.
+    void UpdatePreview()
+    {
+        if (kind != 2 || preview == null || devList == null || widgetLayout == null || audFor == null || audFor.SelectedIndex < 0) return;
+        try
+        {
+            Config c = a.Cfg().Copy(); ReadWidget(c); c.WidgetOpacity = 100;
+            if (previewWidget == null || previewWidget.IsDisposed) previewWidget = new StatusWidget(a);
+            // As it would be with the output device chosen on the audio card in use.
+            HubStatus s = previewStatus.Copy(); string dev = audForNames[audFor.SelectedIndex];
+            if (dev.Length > 0) { s.OutputFull = dev; s.Output = OutName(dev, c); }
+            else if (audBy.ContainsKey(s.OutputFull)) s.OutputFull = "";
+            previewWidget.Apply(c, s);
+            var shot = new Bitmap(previewWidget.Width, previewWidget.Height);
+            previewWidget.DrawToBitmap(shot, new Rectangle(0, 0, shot.Width, shot.Height));
+            if (previewShot != null) previewShot.Dispose();
+            previewShot = shot; preview.Invalidate();
+        }
+        catch { }
+    }
+    // A widget option was switched from the widget's menu while this page has unsaved changes: show that one option as it now is.
+    public void SyncToggles()
+    {
+        if (kind != 2 || widgetLock == null || widgetLock.IsDisposed) return;
+        Config c = a.Cfg(); widgetLock.Checked = c.WidgetLock; widgetSnap.Checked = c.WidgetSnap; widgetTop.Checked = c.WidgetOnTop;
+    }
+    public void SetStatus(HubStatus s) { previewStatus = s; if (kind == 2 && widgetOn != null && !widgetOn.IsDisposed) widgetOn.Checked = s.WidgetOn; if (kind == 2 && Visible) { ShowInUse(); UpdatePreview(); } }
+    protected override void OnVisibleChanged(EventArgs e) { base.OnVisibleChanged(e); if (Visible) { ShowInUse(); UpdatePreview(); } }
+    // Until a device is chosen by hand, the audio card shows the list of the output device in use.
+    void ShowInUse()
+    {
+        if (kind != 2 || audFor == null || audPicked) return;
+        int at = audForNames.FindIndex(delegate(string n) { return n.Length > 0 && string.Equals(n, previewStatus.OutputFull, StringComparison.OrdinalIgnoreCase); });
+        if (at < 0 || at == audFor.SelectedIndex) return;
+        audLoading = true; audFor.SelectedIndex = at; audLoading = false;
     }
 
     void BuildModes(Config c)
     {
         bool canLock = a.CanLock(), fromKb = a.NameFromKeyboard(0) || a.NameFromKeyboard(1) || a.NameFromKeyboard(2);
-        top.Add(Ui.Heading("Keyboard profiles", fromKb ? "Names set in Keychron Launcher are read from the keyboard." : canLock ? "Names as in Keychron Launcher." : "Names as in Keychron Launcher. The Windows key lock needs custom firmware v5."));
+        top.Add(Ui.Section("Modes"));
+        bottom.Add(Ui.Section("Keyboard profiles"));
         for (int i = 0; i < 3; i++)
         {
-            kbNames[i] = Ui.MakeText(c.KbNames[i], 220);
+            kbNames[i] = Ui.MakeText(c.KbNames[i], 180);
             kbNames[i].TextChanged += delegate { RefreshChoices(); }; kbNames[i].ReadOnly = a.NameFromKeyboard(i);
             if (kbNames[i].ReadOnly) { kbNames[i].ForeColor = Ui.Dim; kbNames[i].TabStop = false; }   // read from the keyboard: shown, not edited here
             winLock[i] = Ui.MakeCheck("Lock Windows key", (c.WinLockMask & (1 << i)) != 0); winLock[i].Enabled = canLock;
-            top.Add(Ui.MakeRow(34, Ui.MakeLabel("Profile " + (i + 1), true, Ui.F9), 16, kbNames[i], 100, winLock[i], 340));
+            bottom.Add(Ui.MakeRow(32, Ui.MakeLabel("Profile " + (i + 1), true, Ui.F9), 16, kbNames[i], 84, winLock[i], 290));
         }
-        top.Add(Ui.Heading("Modes", "A mode sets the keyboard profile and the mouse's onboard slot together."));
-        top.Add(Ui.MakeRow(22, Ui.MakeLabel("Name", true, Ui.F85), 16, Ui.MakeLabel("Keyboard", true, Ui.F85), 196, Ui.MakeLabel("Mouse", true, Ui.F85), 336));
-        for (int i = 0; i < c.Modes.Count; i++) AddModeRow(c.Modes[i].Name, c.Modes[i].Kb, c.Modes[i].Mouse, c.Modes[i].Light).OrigIndex = i;
+        string note = fromKb ? "Names set in Keychron Launcher are read from the keyboard." : !canLock ? "The Windows key lock needs custom firmware v5." : null;
+        if (note != null) bottom.Add(Ui.MakeRow(24, Ui.MakeLabel(note, true, Ui.F85), 16));
+        modeOuts.Clear();
+        var outs = AudioOut.Devices(); c.SortOutputs(outs);
+        presentOuts = outs.ConvertAll(delegate(KeyValuePair<string, string> d) { return d.Value; });
+        foreach (KeyValuePair<string, string> d in outs) if (!c.IsHidden(d.Value)) modeOuts.Add(new KeyValuePair<string, string>(d.Value, OutNameSaved(d.Value, c)));
+        for (int i = 0; i < c.Modes.Count; i++) AddModeRow(c.Modes[i].Name, c.Modes[i].Kb, c.Modes[i].Mouse, c.Modes[i].Light, c.Modes[i].Output).OrigIndex = i;
         Button addMode = Ui.MakeButton("Add mode", 100, false);
         addMode.Click += delegate
         {
             if (modes.Count >= 9) { ShowStatus("Nine modes at most (the tray icon shows one digit).", true); return; }
-            AddModeRow("", 0, 0, -1); RefreshChoices(); Restack(); body.ScrollControlIntoView(addModeRow); modes[modes.Count - 1].Name.Focus();
+            AddModeRow("", 0, 0, -1, ""); RefreshChoices(); Restack(); body.ScrollControlIntoView(addModeRow); modes[modes.Count - 1].Name.Focus();
         };
-        addModeRow = Ui.MakeRow(52, addMode, 16);
+        // Where the keyboard's profiles and the mouse's slots are set up.
+        Button launcher = Ui.MakeButton("Open Keychron Launcher", 166, false);
+        launcher.Click += delegate { try { System.Diagnostics.Process.Start("https://launcher.keychron.com/"); } catch (Exception ex) { ShowStatus("Couldn't open the browser: " + ex.Message, true); } };
+        Button ghub = Ui.MakeButton("Open G HUB", 100, false);
+        ghub.Click += delegate
+        {
+            string exe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"LGHUB\lghub.exe");
+            if (!File.Exists(exe)) { ShowStatus("G HUB was not found in " + Path.GetDirectoryName(exe) + ".", true); return; }
+            try { System.Diagnostics.Process.Start(exe); ShowStatus("G HUB opened. Close it again when done, or the mouse will not switch slots.", false); }
+            catch (Exception ex) { ShowStatus("Couldn't open G HUB: " + ex.Message, true); }
+        };
+        addModeRow = Ui.MakeRow(42, addMode, 16, launcher, 484 - 100 - 8 - 166, ghub, 484 - 100);
         RefreshChoices();
     }
 
     static string Num(double d) { return d.ToString(System.Globalization.CultureInfo.InvariantCulture); }
 
-    ModeRow AddModeRow(string name, int kb, int mouse, int light)
+    // A text box in a frame the height of a drop-down, as Ui.MakeRow gives the ones it is handed.
+    static Control Framed(TextBox tb)
+    {
+        var frame = new Panel(); frame.BackColor = tb.BackColor; frame.BorderStyle = BorderStyle.FixedSingle; frame.Size = new Size(tb.Width, 24); frame.Cursor = Cursors.IBeam;
+        tb.BorderStyle = BorderStyle.None; tb.Width = frame.Width - 12; tb.Location = new Point(5, Math.Max(0, (frame.ClientSize.Height - tb.Height) / 2));
+        frame.Controls.Add(tb); frame.Click += delegate { tb.Focus(); };
+        return frame;
+    }
+
+    // A mode is a card: its name, then a line for each device it sets - keyboard (profile and backlight), mouse, audio - with what the
+    // chosen profile or slot is set to beside it.
+    ModeRow AddModeRow(string name, int kb, int mouse, int light, string output)
     {
         var r = new ModeRow();
-        r.Name = Ui.MakeText(name, 170);
-        r.Kb = Ui.MakeCombo(130, delegate(int i) { return i >= 1 ? a.KbDetail(i) : ""; }); r.Mouse = Ui.MakeCombo(120, delegate(int i) { return i >= 1 && i < r.Slots.Count ? a.MouseDetail(r.Slots[i]) : ""; });
-        // Slots the mouse has switched off are left out, except the one this mode already uses.
-        r.Mouse.Items.Add("Don't change"); r.Slots.Add(0);
-        for (int i = 1; i <= 5; i++) if (i == mouse || a.SlotInUse(i)) { r.Mouse.Items.Add("Slot " + i); r.Slots.Add(i); }
-        r.Mouse.SelectedIndex = Math.Max(0, r.Slots.IndexOf(mouse));
-        r.Kb.Tag = kb;   // filled by RefreshChoices, which knows the profile names
-        Button remove = Ui.MakeButton("×", 28, false); remove.Font = new Font("Segoe UI", 11f);
+        var card = new Panel(); card.SetBounds(16, 0, 468, 162); card.BackColor = Ui.Card;
+        using (GraphicsPath gp = Ui.RoundRect(new Rectangle(0, 0, card.Width, card.Height), 6)) card.Region = new Region(gp);
+        r.Row = new Panel(); r.Row.Size = new Size(Ui.RowW, 170); r.Row.BackColor = Ui.Bg; r.Row.Controls.Add(card);
+        const int X = 76, Y1 = 38, YL = 68, Y2 = 98, Y3 = 128;   // where the fields start, and the four lines: keyboard, its backlight, mouse, audio
+
+        r.Name = Ui.MakeText(name, 170); r.Name.Font = Ui.F9b;
+        Control nameBox = Framed(r.Name); nameBox.Location = new Point(10, 8);
+        Button remove = Ui.MakeButton("×", 24, false); remove.Font = new Font("Segoe UI", 11f); remove.Size = new Size(24, 24); remove.Location = new Point(card.Width - 34, 8);
         remove.Click += delegate
         {
             if (modes.Count == 1) { ShowStatus("Keep at least one mode.", true); return; }
             modes.Remove(r); Restack();
         };
-        r.Row = Ui.MakeRow(34, r.Name, 16, r.Kb, 196, r.Mouse, 336, remove, 466);
-        // Under the row: what the chosen profile and slot are set to.
-        r.Row.Height = 108;
-        r.KbInfo = Ui.MakeLabel("", true, Ui.F85); r.MouseInfo = Ui.MakeLabel("", true, Ui.F85);
-        Label kbTag = Ui.MakeLabel("Keyboard", true, Ui.F85), mouseTag = Ui.MakeLabel("Mouse", true, Ui.F85);
-        kbTag.ForeColor = mouseTag.ForeColor = Color.FromArgb(120, 120, 130);
-        kbTag.Location = new Point(18, 36); r.KbInfo.Location = new Point(84, 36);
-        mouseTag.Location = new Point(18, 54); r.MouseInfo.Location = new Point(84, 54);
-        r.Row.Controls.AddRange(new Control[] { kbTag, r.KbInfo, mouseTag, r.MouseInfo });
-        // Third line: the backlight this mode sets. The slider shows only with "On", and letting go of it shows that brightness on the keyboard.
-        Label lightTag = Ui.MakeLabel("Backlight", true, Ui.F85); lightTag.ForeColor = kbTag.ForeColor; lightTag.Location = new Point(18, 80);
-        r.LightMode = Ui.MakeCombo(110, delegate(int i) { return ""; }); r.LightMode.Items.AddRange(new object[] { "Don't change", "Off", "On" });
-        r.LightMode.Location = new Point(84, 75); r.LightMode.Enabled = a.CanLight();
-        r.Bright = new LightSlider(); r.Bright.Location = new Point(206, 77); r.Bright.Value = light > 0 ? light : 60;
-        r.BrightText = Ui.MakeLabel("", true, Ui.F85); r.BrightText.Location = new Point(382, 80);
-        r.Row.Controls.AddRange(new Control[] { lightTag, r.LightMode, r.Bright, r.BrightText });
+
+        // Keyboard: the profile, with what it is set to beside it.
+        r.Kb = Ui.MakeCombo(96, delegate(int i) { return i >= 1 ? a.KbDetail(i) : ""; }); r.Kb.Location = new Point(X, Y1);
+        r.Kb.Tag = kb;   // filled by RefreshChoices, which knows the profile names
+        r.KbInfo = new Label(); r.MouseInfo = new Label();
+        foreach (Label info in new Label[] { r.KbInfo, r.MouseInfo }) { info.AutoSize = false; info.AutoEllipsis = true; info.Font = Ui.F85; info.ForeColor = Color.FromArgb(140, 142, 154); info.BackColor = Color.Transparent; info.TextAlign = ContentAlignment.MiddleLeft; }
+        r.KbInfo.SetBounds(X + 96 + 8, Y1 - 3, card.Width - (X + 96 + 8) - 8, 30);
+        // Its backlight: left alone, off, or on at a brightness. The slider shows only with "On", and letting go of it shows that brightness on the keyboard.
+        r.LightMode = Ui.MakeCombo(96); r.LightMode.Location = new Point(X, YL); r.LightMode.Enabled = a.CanLight();
+        r.LightMode.Items.AddRange(new object[] { "No change", "Off", "On" });
+        r.Bright = new LightSlider(); r.Bright.BackColor = Ui.Card; r.Bright.Width = 180; r.Bright.Location = new Point(X + 96 + 2, YL + 2); r.Bright.Value = light > 0 ? light : 60;
+        r.BrightText = Ui.MakeLabel("", true, Ui.F9); r.BrightText.Location = new Point(X + 96 + 2 + 184, YL + 4);
         EventHandler showLight = delegate { bool on = r.LightMode.SelectedIndex == 2; r.Bright.Visible = r.BrightText.Visible = on; r.BrightText.Text = r.Bright.Value + "%"; };
         r.LightMode.SelectedIndexChanged += showLight; r.Bright.ValueChanged += showLight;
         r.Bright.Released += delegate { a.PreviewLight(r.Bright.Value); };
         r.LightMode.SelectedIndex = light < 0 ? 0 : light == 0 ? 1 : 2;
+
+        // Mouse: the onboard slot. Slots the mouse has switched off are left out, except the one this mode already uses.
+        r.Mouse = Ui.MakeCombo(96, delegate(int i) { return i >= 1 && i < r.Slots.Count ? a.MouseDetail(r.Slots[i]) : ""; }); r.Mouse.Location = new Point(X, Y2);
+        r.Mouse.Items.Add("Don't change"); r.Slots.Add(0);
+        for (int i = 1; i <= 5; i++) if (i == mouse || a.SlotInUse(i)) { r.Mouse.Items.Add("Slot " + i); r.Slots.Add(i); }
+        r.Mouse.SelectedIndex = Math.Max(0, r.Slots.IndexOf(mouse));
+        r.MouseInfo.SetBounds(X + 96 + 8, Y2 - 3, card.Width - (X + 96 + 8) - 8, 30);
+
+        // Audio: the output device to switch to.
+        r.Out = Ui.MakeCombo(170); r.Out.Location = new Point(X, Y3); r.Out.Items.Add("No change"); r.Outs.Add("");
+        foreach (KeyValuePair<string, string> d in modeOuts) { r.Out.Items.Add(d.Value); r.Outs.Add(d.Key); }
+        int at = r.Outs.FindIndex(delegate(string n) { return n.Length > 0 && Config.SameDevice(n, output); });
+        if (at < 0 && output.Length > 0) { r.Out.Items.Add(Config.ShortOutput(output) + (presentOuts.Exists(delegate(string n) { return Config.SameDevice(n, output); }) ? "  (hidden)" : "  (not there now)")); r.Outs.Add(output); at = r.Outs.Count - 1; }   // unplugged or hidden: kept
+        r.Out.SelectedIndex = Math.Max(0, at);
+
+        Label kbTag = Ui.MakeLabel("Keyboard", true, Ui.F9), lightTag = Ui.MakeLabel("Backlight", true, Ui.F9), mouseTag = Ui.MakeLabel("Mouse", true, Ui.F9), outTag = Ui.MakeLabel("Audio", true, Ui.F9);
+        kbTag.Location = new Point(10, Y1 + 4); lightTag.Location = new Point(10, YL + 4); mouseTag.Location = new Point(10, Y2 + 4); outTag.Location = new Point(10, Y3 + 4);
+        card.Controls.AddRange(new Control[] { nameBox, remove, kbTag, r.Kb, r.KbInfo, lightTag, r.LightMode, r.Bright, r.BrightText, mouseTag, r.Mouse, r.MouseInfo, outTag, r.Out });
         r.Kb.SelectedIndexChanged += delegate { ShowInfo(r); }; r.Mouse.SelectedIndexChanged += delegate { ShowInfo(r); };
         ShowInfo(r);
         modes.Add(r);
@@ -1064,13 +2199,13 @@ class SettingsPage : Panel
 
     static string LightName(int light) { return light < 0 ? "unchanged" : light == 0 ? "off" : light + "%"; }
 
-    // The two lines under a mode: what its keyboard profile and mouse slot are set to, as far as the devices have said.
+    // Beside a mode's keyboard profile and mouse slot: what each is set to, as far as the devices have said.
     void ShowInfo(ModeRow m)
     {
         int kb = m.Kb.SelectedIndex, mouse = m.Slot;
         string k = kb >= 1 ? a.KbDetail(kb) : "", s = mouse >= 1 ? a.MouseDetail(mouse) : "";
-        m.KbInfo.Text = kb < 1 ? "Left as it is" : k.Length > 0 ? k : "Shown once this profile has been active";
-        m.MouseInfo.Text = mouse < 1 ? "Left as it is" : s.Length > 0 ? s : "Not read from the mouse yet";
+        m.KbInfo.Text = kb < 1 ? "" : k.Length > 0 ? k : "not read yet: shown once this profile has been active";
+        m.MouseInfo.Text = mouse < 1 ? "" : s.Length > 0 ? s : "not read from the mouse yet";
     }
 
     // Fills each mode's keyboard-profile drop-down from the current profile names, keeping its selection.
@@ -1092,6 +2227,7 @@ class SettingsPage : Panel
         var rows = new List<Control>(top);
         foreach (ModeRow m in modes) rows.Add(m.Row);
         if (addModeRow != null) rows.Add(addModeRow);
+        rows.AddRange(bottom);
         int scroll = -body.AutoScrollPosition.Y;
         body.AutoScrollPosition = new Point(0, 0);
         body.Controls.Clear();
@@ -1109,16 +2245,56 @@ class SettingsPage : Panel
         ShowStatus(what + ": enter a number, 0 or more.", true); box.Focus(); return false;
     }
 
-    void Save()
+    // Saves the page. False if an entry needs fixing first (the status line says what) or it could not be written. With the window
+    // closing, the pages are not built again afterwards: they are going, and another of them may still have changes of its own to save.
+    public bool SaveNow(bool closing)
     {
         string done;
-        try { done = modesTab ? SaveModes() : SaveGeneral(); }
-        catch (Exception ex) { ShowStatus("Couldn't save: " + ex.Message, true); return; }
-        if (done == null) return;   // something needs fixing first; the status line says what
+        try { done = kind == 1 ? SaveModes() : kind == 2 ? SaveWidget() : SaveGeneral(); }
+        catch (Exception ex) { ShowStatus("Couldn't save: " + ex.Message, true); return false; }
+        if (done == null) return false;
         a.SettingsSaved();
+        if (closing) { clean = Snapshot(); return true; }
         Rebuild();
         afterSave();
         ShowStatus(done, false);
+        return true;
+    }
+
+    // Everything on the page that Save would write, as one string: compared with how it was when the page was built, it tells whether
+    // anything was changed. Left out: what shows a choice without being one (the device whose audio list is on view, and that list).
+    string clean = "";
+    public bool Dirty { get { return Snapshot() != clean; } }
+    string Snapshot()
+    {
+        var sb = new System.Text.StringBuilder();
+        Action<Control> walk = null;
+        walk = delegate(Control c)
+        {
+            if ("nosnap".Equals(c.Tag)) return;
+            if (c is TextBox) sb.Append(c.Text);
+            else if (c is ComboBox) sb.Append(((ComboBox)c).SelectedIndex);
+            else if (c is CheckBox) sb.Append(((CheckBox)c).Checked);
+            else if (c is Pill) sb.Append(((Pill)c).Checked);
+            else if (c is LightSlider) sb.Append(((LightSlider)c).Value);
+            else if (c is OrderList) foreach (OrderList.Item it in ((OrderList)c).Items) sb.Append(it.Key).Append(it.On ? '+' : '-');
+            sb.Append('|');
+            foreach (Control child in c.Controls) walk(child);
+        };
+        foreach (Control row in body.Controls) walk(row);
+        if (kind == 2)
+        {
+            foreach (KeyValuePair<string, TextBox> n in outNames) sb.Append(n.Key).Append('|');
+            Func<int, List<int>, string> shown = delegate(int mask, List<int> order)
+            {
+                var set = new Config(); set.WidgetAudio = mask; set.WidgetAudioOrder = order;
+                return string.Join(",", set.AudioOrder().ConvertAll(delegate(int i) { return i.ToString(); }).ToArray());
+            };
+            sb.Append(audOutput).Append(shown(audMask, audOrder));
+            var keys = new List<string>(audBy.Keys); keys.Sort(StringComparer.OrdinalIgnoreCase);
+            foreach (string k in keys) sb.Append('|').Append(Config.CleanName(k)).Append(':').Append(shown(audBy[k].Key, audBy[k].Value));
+        }
+        return sb.ToString();
     }
 
     // Checks and writes the general options. Returns the message to show, or null if an entry needs fixing.
@@ -1145,7 +2321,58 @@ class SettingsPage : Panel
         Config.SaveSetting(path, "charge_pulse_seconds", Num(pulseS));
         Config.SaveSetting(path, "charged_notice", chargedNotice.Checked ? "on" : "off");
         Config.SaveSetting(path, "charged_level", level.ToString());
+        Config.SaveSetting(path, "note_gg", noteGg.Checked ? "on" : "off");
+        Config.SaveSetting(path, "note_ghub", noteGhub.Checked ? "on" : "off");
         if (autoStart.Checked != autoStartWas) a.SetAutoStart(autoStart.Checked);
+        return "Saved";
+    }
+
+    // The same for the widget's options.
+    string SaveWidget()
+    {
+        int opacity;
+        if (!int.TryParse(widgetOpacity.Text.Trim(), out opacity) || opacity < 30 || opacity > 100) { ShowStatus("Opacity: a whole number from 30 to 100.", true); widgetOpacity.Focus(); return null; }
+        string path = a.ConfigPath;
+        Config.Load(path);   // creates the file if it is missing
+        var c = new Config(); ReadWidget(c);
+        var devs = c.WidgetDeviceOrder.ConvertAll(delegate(int i) { return Config.WidgetDeviceNames[i]; });
+        var aud = c.WidgetAudioOrder.ConvertAll(delegate(int i) { return Config.WidgetAudioNames[i]; });
+        if ((c.WidgetAudio & 128) != 0) aud.Add(Config.WidgetAudioNames[7]);
+        Config.SaveSetting(path, "widget_layout", c.WidgetLayout);
+        Config.SaveSetting(path, "widget_mode", c.WidgetMode ? "on" : "off");
+        Config.SaveSetting(path, "widget_devices", string.Join(", ", devs.ToArray()));
+        Config.SaveSetting(path, "widget_details", Config.MaskText(c.WidgetDetails, Config.WidgetDetailNames));
+        Config.SaveSetting(path, "widget_audio", string.Join(", ", aud.ToArray()));
+        var by = new List<string>();
+        foreach (KeyValuePair<string, KeyValuePair<int, List<int>>> own in c.AudioBy)
+        {
+            var on = own.Value.Value.FindAll(delegate(int i) { return (own.Value.Key >> i & 1) != 0; }).ConvertAll(delegate(int i) { return Config.WidgetAudioNames[i]; });
+            by.Add(Config.CleanName(own.Key) + " -> " + (on.Count > 0 ? string.Join(", ", on.ToArray()) : "none"));
+        }
+        Config.SaveSetting(path, "widget_audio_by_device", string.Join("; ", by.ToArray()));
+        // A name is kept only where it differs from the automatic one.
+        var named = new List<string>();
+        foreach (KeyValuePair<string, TextBox> n in outNames)
+        {
+            string name = n.Value.Text.Trim().Replace(";", ",").Replace("=", "-").Replace("->", "-");
+            if (name.Length > 0 && name != Config.ShortOutput(n.Key)) named.Add(Config.CleanName(n.Key) + " -> " + name);
+        }
+        foreach (KeyValuePair<string, string> n in otherOutNames) named.Add(n.Key + " -> " + n.Value);
+        Config.SaveSetting(path, "output_names", string.Join("; ", named.ToArray()));
+        // The order as listed, then the devices that were in it before and are not there now.
+        var order = outNames.ConvertAll(delegate(KeyValuePair<string, TextBox> n) { return Config.CleanName(n.Key); });
+        foreach (string was in a.Cfg().OutputOrder) if (!order.Exists(delegate(string o) { return Config.SameOut(o, was); })) order.Add(was);
+        Config.SaveSetting(path, "output_order", string.Join("; ", order.ToArray()));
+        // Hidden: those switched off here, and those hidden before that are not there now.
+        var hidden = new List<string>();
+        foreach (KeyValuePair<string, Pill> l in outListed) if (!l.Value.Checked) hidden.Add(Config.CleanName(l.Key));
+        foreach (string was in a.Cfg().OutputHidden) if (!outListed.ContainsKey(was) && !hidden.Contains(was)) hidden.Add(was);
+        Config.SaveSetting(path, "output_hidden", string.Join("; ", hidden.ToArray()));
+        Config.SaveSetting(path, "widget_opacity", opacity.ToString());
+        Config.SaveSetting(path, "widget_on_top", widgetTop.Checked ? "on" : "off");
+        Config.SaveSetting(path, "widget_lock", widgetLock.Checked ? "on" : "off");
+        Config.SaveSetting(path, "widget_snap", widgetSnap.Checked ? "on" : "off");
+        Config.SaveSetting(path, "widget_hide_in_games", widgetHide.Checked ? "on" : "off");
         return "Saved";
     }
 
@@ -1165,7 +2392,7 @@ class SettingsPage : Panel
         string path = a.ConfigPath;
         Config old = Config.Load(path);   // the games and default as they are on disk now; also creates the file if it is missing
         var c = new Config();
-        foreach (ModeRow m in modes) { var mode = new Mode(); mode.Name = m.Name.Text.Trim(); mode.Kb = m.Kb.SelectedIndex; mode.Mouse = m.Slot; mode.Light = m.Light; c.Modes.Add(mode); }
+        foreach (ModeRow m in modes) { var mode = new Mode(); mode.Name = m.Name.Text.Trim(); mode.Kb = m.Kb.SelectedIndex; mode.Mouse = m.Slot; mode.Light = m.Light; mode.Output = m.Output; c.Modes.Add(mode); }
         // Games and the default name their mode, so carry each over to its mode's new name or position. A game whose mode was removed goes too.
         int dropped = 0;
         foreach (KeyValuePair<string, int> g in old.Games)
@@ -1191,6 +2418,7 @@ class SettingsPage : Panel
             if (was < 0 || was >= old.Modes.Count) continue;
             Mode before = old.Modes[was], after = c.Modes[i];
             if (before.Kb != after.Kb) changes.Add(after.Name + " keyboard " + (before.Kb > 0 ? old.KbName(before.Kb) : "unchanged") + " → " + (after.Kb > 0 ? kbNames[after.Kb - 1].Text.Trim() : "unchanged"));
+            if (!Config.SameDevice(before.Output, after.Output)) changes.Add(after.Name + " audio output " + (before.Output.Length > 0 ? Config.ShortOutput(before.Output) : "unchanged") + " → " + (after.Output.Length > 0 ? Config.ShortOutput(after.Output) : "unchanged"));
             if (before.Light != after.Light) changes.Add(after.Name + " backlight " + LightName(before.Light) + " → " + LightName(after.Light));
             if (before.Mouse != after.Mouse) changes.Add(after.Name + " mouse " + (before.Mouse > 0 ? "slot " + before.Mouse : "unchanged") + " → " + (after.Mouse > 0 ? "slot " + after.Mouse : "unchanged"));
         }
