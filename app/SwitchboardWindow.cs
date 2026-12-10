@@ -1380,8 +1380,10 @@ class HubActions
     public Func<int, bool> NameFromKeyboard;
     public Func<int, bool> SlotInUse;                  // false when the mouse has that slot switched off
     public Func<int, string> KbDetail, MouseDetail;   // what keyboard profile 1-3 / mouse slot 1-5 is set to, "" when not known
+    public Func<int, string> MouseName;                // mouse slot 1-5's name from the mouse, or "Slot N"
     public Action<bool> SetAutoStart;
     public Action SettingsSaved;
+    public Func<int, int, BatteryReport> History;      // device (0 keyboard, 1 mouse, 2 headset), days back (0 = all of it)
 }
 
 class MainWindow : Form
@@ -1392,7 +1394,7 @@ class MainWindow : Form
     Panel nav = new Panel();
     Button[] navButtons = new Button[PageNames.Length];
     Control[] pages = new Control[PageNames.Length];
-    HomePage home; GamesPage games; SettingsPage modesPage, widgetPage, settings;
+    HomePage home; GamesPage games; SettingsPage modesPage, widgetPage, settings; HistoryPage history;
     int page = -1;
 
     public MainWindow(HubActions a, HubStatus status, int startPage)
@@ -1427,6 +1429,10 @@ class MainWindow : Form
         pages[3] = widgetPage = new SettingsPage(a, 2, delegate { ConfigChanged(false); });
         pages[4] = settings = new SettingsPage(a, 0, delegate { ConfigChanged(false); modesPage.Rebuild(); });
         foreach (Control p in pages) { p.SetBounds(0, NavH, W, pageH); p.Visible = false; Controls.Add(p); }
+        // A device's battery history takes the Devices page's place until "Devices" is clicked, above or in the nav.
+        history = new HistoryPage(a); history.SetBounds(0, NavH, W, pageH); history.Visible = false; Controls.Add(history);
+        history.Back = delegate { history.Visible = false; home.Visible = true; };
+        home.OpenHistory = delegate(int dev) { if (dev < home.DeviceCount) { history.ShowDevice(dev, home.DeviceTitle(dev)); history.Visible = true; home.Visible = false; } };
         SetStatus(status);
         ShowPage(startPage);
     }
@@ -1459,14 +1465,15 @@ class MainWindow : Form
 
     public void ShowPage(int i)
     {
-        if (i == page) return;
+        if (i == page && !history.Visible) return;
         page = i;
+        history.Visible = false;
         for (int k = 0; k < pages.Length; k++) { pages[k].Visible = k == i; navButtons[k].ForeColor = k == i ? Color.White : Ui.Dim; }
         if (i == 1) games.Reload();
         nav.Invalidate();
     }
 
-    public void SetStatus(HubStatus s) { home.SetStatus(s); if (widgetPage != null) widgetPage.SetStatus(s); }
+    public void SetStatus(HubStatus s) { home.SetStatus(s); if (widgetPage != null) widgetPage.SetStatus(s); if (history != null && history.Visible) history.Reload(); }
 
     // The settings file changed (a game added from the tray menu, settings saved or reloaded). Deferred, because the
     // change may have come from one of the controls that is about to be rebuilt.
@@ -1510,8 +1517,35 @@ class HomePage : Panel
         };
     }
 
-    protected override void OnVisibleChanged(EventArgs e) { base.OnVisibleChanged(e); UpdatePulse(); }
+    protected override void OnVisibleChanged(EventArgs e) { base.OnVisibleChanged(e); UpdatePulse(); if (!Visible) SetHover(-1); }
     protected override void Dispose(bool disposing) { if (disposing) pulse.Dispose(); base.Dispose(disposing); }
+
+    // A device card opens that device's battery history. Nothing marks this at rest; a card lights up under the mouse.
+    public Action<int> OpenHistory;
+    int hoverCard = -1;
+    int CardAt(Point p)
+    {
+        for (int i = 0; i < st.Devices.Length; i++) if (Scrolled(CardRect(i)).Contains(p)) return i;
+        return -1;
+    }
+    void SetHover(int i)
+    {
+        if (i == hoverCard) return;
+        if (hoverCard >= 0 && hoverCard < st.Devices.Length) Invalidate(Scrolled(CardRect(hoverCard)));
+        hoverCard = i; Cursor = i >= 0 ? Cursors.Hand : Cursors.Default;
+        if (i >= 0) Invalidate(Scrolled(CardRect(i)));
+    }
+    protected override void OnMouseMove(MouseEventArgs e) { base.OnMouseMove(e); SetHover(CardAt(e.Location)); }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); SetHover(-1); }
+    protected override void OnMouseClick(MouseEventArgs e)
+    {
+        base.OnMouseClick(e);
+        int i = CardAt(e.Location);
+        if (e.Button == MouseButtons.Left && i >= 0 && OpenHistory != null) { SetHover(-1); OpenHistory(i); }
+    }
+
+    public int DeviceCount { get { return st.Devices.Length; } }
+    public string DeviceTitle(int i) { return st.Devices[i].Title; }
 
     public void SetStatus(HubStatus s)
     {
@@ -1576,7 +1610,7 @@ class HomePage : Panel
             for (int i = 0; i < st.Devices.Length; i++)
             {
                 DeviceInfo d = st.Devices[i]; Rectangle c = CardRect(i);
-                using (GraphicsPath gp = Ui.RoundRect(c, 10)) g.FillPath(card, gp);
+                using (GraphicsPath gp = Ui.RoundRect(c, 10)) if (i == hoverCard) using (var lit = new SolidBrush(Color.FromArgb(41, 42, 51))) g.FillPath(lit, gp); else g.FillPath(card, gp);
                 DrawRing(g, RingRect(i), d);
                 int tx = c.X + 126;
                 Ui.Text(g, d.Title, Ui.F11b, Color.White, tx, c.Y + 13);
@@ -1619,6 +1653,234 @@ class HomePage : Panel
         var r = new Rectangle(right - sz.Width - 20, top, sz.Width + 20, 22);
         using (GraphicsPath gp = Ui.RoundRect(r, 11)) using (var b = new SolidBrush(back)) g.FillPath(b, gp);
         Ui.Text(g, d.State, Ui.F85, fore, r.X + 10, r.Y + (r.Height - sz.Height) / 2);
+    }
+}
+
+// One device's battery over the last 30 days, opened from its card on the Devices page: four figures, a chart of the level on battery
+// with the charges shaded and each stretch's drain, and the charges listed.
+class HistoryPage : Panel
+{
+    const int Pad = 16, TilesY = 48, TileH = 58, ChartY = 118, ChartH = 232, ListY = 366, RowH = 22, MaxRows = 8;
+    static readonly System.Globalization.CultureInfo Inv = System.Globalization.CultureInfo.InvariantCulture;
+    HubActions a;
+    int dev; string title = "";
+    BatteryReport r = new BatteryReport();
+    Rectangle backRect; bool backHover;
+    public Action Back;
+    // The range the chart and the charges list cover; the same for every device, and kept while the app runs.
+    static readonly string[] RangeNames = { "7 days", "30 days", "90 days", "All" };
+    static readonly int[] RangeDays = { 7, 30, 90, 0 };
+    static int range = 1;
+    Segmented pick = new Segmented();
+
+    public HistoryPage(HubActions a)
+    {
+        this.a = a; BackColor = Ui.Bg; DoubleBuffered = true; AutoScroll = true; Ui.DarkScroll(this);
+        pick.RowH = 28; pick.Track = Ui.Card; pick.BackColor = Ui.Bg; pick.SetItems(RangeNames, range);
+        pick.Picked += delegate(int i) { range = i; pick.SetItems(RangeNames, range); Reload(); };
+        Controls.Add(pick);
+    }
+
+    protected override void OnLayout(LayoutEventArgs e) { base.OnLayout(e); pick.SetBounds(Pad + CardW - 252, 10 + AutoScrollPosition.Y, 252, pick.HeightFor()); }
+
+    public void ShowDevice(int dev, string title) { this.dev = dev; this.title = title; AutoScrollPosition = new Point(0, 0); pick.SetItems(RangeNames, range); Reload(); }
+
+    public void Reload()
+    {
+        if (a.History != null) r = a.History(dev, RangeDays[range]);
+        int rows = Math.Min(MaxRows, r.Charges.Count) + (r.Charges.Count > MaxRows ? 1 : 0);
+        AutoScrollMinSize = new Size(0, ListY + 34 + Math.Max(1, rows) * RowH + (r.Rough ? 44 : 26) + Pad);
+        Invalidate();
+    }
+
+    int CardW { get { return ClientSize.Width - 2 * Pad; } }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        bool on = backRect.Contains(e.X, e.Y - AutoScrollPosition.Y);
+        if (on != backHover) { backHover = on; Cursor = on ? Cursors.Hand : Cursors.Default; Invalidate(); }
+    }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); if (backHover) { backHover = false; Cursor = Cursors.Default; Invalidate(); } }
+    protected override void OnMouseClick(MouseEventArgs e)
+    {
+        base.OnMouseClick(e);
+        if (e.Button == MouseButtons.Left && backRect.Contains(e.X, e.Y - AutoScrollPosition.Y) && Back != null) { backHover = false; Cursor = Cursors.Default; Back(); }
+    }
+
+    static string Span(TimeSpan t)
+    {
+        if (t.TotalMinutes < 60) return Math.Max(1, (int)Math.Round(t.TotalMinutes)) + " min";
+        if (t.TotalHours < 24) return (int)t.TotalHours + " h" + (t.Minutes > 0 ? " " + t.Minutes.ToString("00") : "");
+        return (int)t.TotalDays + " d" + (t.Hours > 0 ? " " + t.Hours + " h" : "");
+    }
+    static string Day(DateTime t) { return t.ToString("MMM d", Inv); }
+    static string PerDay(double d) { return d.ToString(d < 10 ? "0.#" : "0", Inv) + "%"; }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.TranslateTransform(0, AutoScrollPosition.Y);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        int cw = CardW;
+
+        // Back link and title
+        string back = "‹  Devices";
+        Size bs = Ui.Measure(g, back, Ui.F9);
+        backRect = new Rectangle(Pad - 4, 14, bs.Width + 8, 24);
+        Ui.Text(g, back, Ui.F9, backHover ? Color.White : Ui.Dim, Pad, 18);
+        Ui.Text(g, title + " battery", Ui.F11b, Color.White, backRect.Right + 14, 15);
+
+        // Figures
+        BatteryReport.Charge last = r.Charges.Count > 0 ? r.Charges[r.Charges.Count - 1] : null;
+        var tiles = new string[][]
+        {
+            r.PerHourOn > 0 ? new string[] { "Drain, last 2 weeks", PerDay(r.PerHourOn) + " an hour" } : new string[] { "Drain, last 2 weeks", r.PerDay > 0 && !r.Rough ? PerDay(r.PerDay) + " a day" : "Not enough yet" },
+            r.PerHourOn > 0 ? new string[] { "A full charge lasts", "About " + Math.Round(100 / r.PerHourOn) + " h of use" } : new string[] { "A full charge lasts", r.PerDay > 0 && !r.Rough ? (100 / r.PerDay >= 2 ? "About " + Math.Round(100 / r.PerDay) + " days" : "About " + Math.Round(2400 / r.PerDay) + " h") : "–" },
+            last == null ? new string[] { "Last charge", "–" }
+                : last.Ongoing ? new string[] { "Charging since " + last.From.ToString("HH:mm", Inv), "From " + last.FromPct + "%" }
+                : new string[] { "Last charge, " + Day(last.From), last.ToPct < 0 ? "From " + last.FromPct + "%" : last.FromPct + " → " + last.ToPct + "%" },
+            // Over all the history, whatever the range: points charged / 100. Only since Switchboard started recording, not the battery's life.
+            r.Cycles < 0 ? new string[] { "Charge cycles", "–" } : new string[] { "Cycles since " + Day(r.CyclesSince), "About " + r.Cycles.ToString(r.Cycles < 10 ? "0.0" : "0", Inv) },
+        };
+        int tw = (cw - 3 * 8) / 4;
+        using (var card = new SolidBrush(Ui.Card))
+            for (int i = 0; i < 4; i++)
+            {
+                var t = new Rectangle(Pad + i * (tw + 8), TilesY, tw, TileH);
+                using (GraphicsPath gp = Ui.RoundRect(t, 8)) g.FillPath(card, gp);
+                Ui.Text(g, tiles[i][0], Ui.F85, Ui.Dim, t.X + 10, t.Y + 9);
+                Font vf = Ui.Measure(g, tiles[i][1], Ui.F11b).Width <= tw - 18 ? Ui.F11b : Ui.F9b;
+                Ui.Text(g, tiles[i][1], vf, Color.White, t.X + 10, t.Y + 29);
+            }
+
+        PaintChart(g, new Rectangle(Pad, ChartY, cw, ChartH));
+        PaintCharges(g, cw);
+    }
+
+    void PaintChart(Graphics g, Rectangle card)
+    {
+        using (var b = new SolidBrush(Ui.Card)) using (GraphicsPath gp = Ui.RoundRect(card, 10)) g.FillPath(b, gp);
+        var plot = new Rectangle(card.X + 40, card.Y + 30, card.Width - 40 - 16, card.Height - 30 - 30);
+        DateTime start = r.Start, end = r.End;
+        if ((end - start).TotalDays < 1) start = end.AddDays(-1);
+        double spanT = (end - start).Ticks;
+        Func<DateTime, float> X = delegate(DateTime t) { return plot.X + (float)((t - start).Ticks / spanT * plot.Width); };
+        Func<int, float> Y = delegate(int p) { return plot.Bottom - p / 100f * plot.Height; };
+
+        // Legend, top right
+        string lg = "Charging";
+        Size ls = Ui.Measure(g, lg, Ui.F85);
+        int lx = plot.Right - ls.Width;
+        using (var band = new SolidBrush(Color.FromArgb(34, 255, 255, 255))) g.FillRectangle(band, lx - 18, card.Y + 11, 12, 10);
+        Ui.Text(g, lg, Ui.F85, Ui.Dim, lx, card.Y + 8);
+        int days = RangeDays[range];
+        Ui.Text(g, days > 0 && r.Start <= r.End.AddDays(-days + 1) ? "Last " + days + " days" : "Since " + Day(r.Start), Ui.F85, Ui.Dim, plot.X, card.Y + 8);
+
+        using (var grid = new Pen(Color.FromArgb(46, 47, 57))) using (var axis = new Pen(Ui.Edge))
+            foreach (int p in new int[] { 100, 50, 0 })
+            {
+                g.DrawLine(p == 0 ? axis : grid, plot.X, Y(p), plot.Right, Y(p));
+                string s = p.ToString(Inv); Size sz = Ui.Measure(g, s, Ui.F85);
+                Ui.Text(g, s, Ui.F85, Ui.Dim, plot.X - 8 - sz.Width, (int)Y(p) - sz.Height / 2);
+            }
+
+        if (r.Lines.Count == 0 && r.Charges.Count == 0)
+        {
+            Ui.Text(g, "No battery readings recorded yet.", Ui.F9, Ui.Dim, plot.X + 12, plot.Y + plot.Height / 2 - 20);
+            return;
+        }
+
+        // Day labels, at midnights, as many as fit
+        int dayCount = Math.Max(1, (int)Math.Ceiling((end - start).TotalDays));
+        int step = 1; while (plot.Width / (double)dayCount * step < 58) step++;
+        for (DateTime d = start.Date.AddDays(1); d < end; d = d.AddDays(step))
+        {
+            string s = Day(d); Size sz = Ui.Measure(g, s, Ui.F85); float x = X(d);
+            using (var tick = new Pen(Ui.Edge)) g.DrawLine(tick, x, plot.Bottom, x, plot.Bottom + 4);
+            Ui.Text(g, s, Ui.F85, Ui.Dim, (int)Math.Max(plot.X, Math.Min(plot.Right - sz.Width, x - sz.Width / 2f)), plot.Bottom + 8);
+        }
+
+        // Charges: a band, and a dashed line from the level before to the level after
+        using (var band = new SolidBrush(Color.FromArgb(22, 255, 255, 255))) using (var dash = new Pen(Color.FromArgb(120, 170, 170, 180), 1.5f))
+        {
+            dash.DashStyle = DashStyle.Dash;
+            foreach (BatteryReport.Charge c in r.Charges)
+            {
+                float x0 = X(c.From), x1 = Math.Max(x0 + 3, X(c.To));
+                g.FillRectangle(band, x0, plot.Y, x1 - x0, plot.Height);
+                if (c.ToPct >= 0) g.DrawLine(dash, x0, Y(c.FromPct), x1, Y(c.ToPct));
+            }
+        }
+
+        // The level on battery
+        using (var pen = new Pen(Ui.Accent, 2f))
+        {
+            pen.LineJoin = LineJoin.Round; pen.StartCap = pen.EndCap = LineCap.Round;
+            foreach (var seg in r.Lines)
+            {
+                if (seg.Count == 1) { g.FillEllipse(Brushes.White, X(seg[0].Key) - 2, Y(seg[0].Value) - 2, 4, 4); continue; }
+                var pts = new PointF[seg.Count];
+                for (int i = 0; i < seg.Count; i++) pts[i] = new PointF(X(seg[i].Key), Y(seg[i].Value));
+                g.DrawLines(pen, pts);
+            }
+        }
+
+        // Each stretch's drain, above its middle, where there is room
+        foreach (BatteryReport.Stretch s in r.Stretches)
+        {
+            if (s.PerDay <= 0) continue;
+            string t = PerDay(s.PerDay) + "/day"; Size sz = Ui.Measure(g, t, Ui.F85);
+            float x0 = X(s.From), x1 = X(s.To);
+            if (x1 - x0 < sz.Width + 8) continue;
+            // Above the highest point of the line under the label, or, with no room there, under its lowest point.
+            float lx0 = (x0 + x1 - sz.Width) / 2 - 12, lx1 = lx0 + sz.Width + 24; int hi = -1, lo = 101;
+            foreach (var seg in r.Lines)
+                for (int i = 0; i < seg.Count; i++)
+                {
+                    float x = X(seg[i].Key);
+                    bool spans = i + 1 < seg.Count && x < lx0 && X(seg[i + 1].Key) > lx1;   // a long flat piece that runs right under it
+                    if ((x >= lx0 && x <= lx1) || spans) { hi = Math.Max(hi, seg[i].Value); lo = Math.Min(lo, seg[i].Value); }
+                }
+            if (hi < 0) { hi = Math.Max(s.FromPct, s.ToPct); lo = Math.Min(s.FromPct, s.ToPct); }
+            int y = (int)(Y(hi) - sz.Height - 6);
+            if (y < plot.Y + 2) y = (int)Y(lo) + 8;
+            Ui.Text(g, t, Ui.F85, Ui.Dim, (int)((x0 + x1 - sz.Width) / 2), y);
+        }
+    }
+
+    void PaintCharges(Graphics g, int cw)
+    {
+        int y = ListY;
+        Ui.Text(g, "Charges", Ui.F9b, Color.FromArgb(215, 215, 222), Pad, y);
+        string count = r.Charges.Count + (r.Charges.Count == 1 ? " charge" : " charges") + " in this range" + (r.Rough && r.Unseen > 0 ?", and " + r.Unseen + " points gained while it was off" : "");
+        Size cs = Ui.Measure(g, count, Ui.F85);
+        Ui.Text(g, count, Ui.F85, Ui.Dim, Pad + cw - cs.Width, y + 1);
+        using (var line = new Pen(Ui.Raised)) g.DrawLine(line, Pad, y + 21, Pad + cw, y + 21);
+        int[] col = { Pad, Pad + 128, Pad + 238, Pad + 338 };
+        string[] head = { "Started", "From → to", "Took", "Then lasted" };
+        y += 30;
+        for (int i = 0; i < 4; i++) Ui.Text(g, head[i], Ui.F85, Ui.Dim, col[i], y);
+        y += RowH;
+        if (r.Charges.Count == 0) { Ui.Text(g, "None in this range.", Ui.F9, Ui.Dim, Pad, y); y += RowH; }
+        for (int k = r.Charges.Count - 1, n = 0; k >= 0 && n < MaxRows; k--, n++)
+        {
+            BatteryReport.Charge c = r.Charges[k];
+            string lasted = c.Ongoing ? "Charging now" : k + 1 < r.Charges.Count ? Span(r.Charges[k + 1].From - c.To) : "On battery now, " + Span(r.End - c.To);
+            string[] cells =
+            {
+                Day(c.From) + "  " + c.From.ToString("HH:mm", Inv),
+                c.Ongoing ? c.FromPct + "% → now" : c.ToPct < 0 ? c.FromPct + " → ?" : c.FromPct + " → " + c.ToPct + "%",
+                Span(c.To - c.From),
+                lasted,
+            };
+            for (int i = 0; i < 4; i++) Ui.Text(g, cells[i], Ui.F9, c.Ongoing && i > 0 ? Ui.Amber : Color.White, col[i], y);
+            y += RowH;
+        }
+        if (r.Charges.Count > MaxRows) { Ui.Text(g, "and " + (r.Charges.Count - MaxRows) + " earlier", Ui.F9, Ui.Dim, Pad, y); y += RowH; }
+        y += 6;
+        Ui.Text(g, "\"To\" is the level a quarter of an hour after unplugging, once the reading has settled.", Ui.F85, Ui.Dim, Pad, y);
+        if (r.Rough) Ui.Text(g, "The headset reports only while it is on, so its figures are rough. \"?\": not switched on since.", Ui.F85, Ui.Dim, Pad, y + 18);
     }
 }
 
@@ -1738,7 +2000,7 @@ class SettingsPage : Panel
     List<KeyValuePair<string, string>> modeOuts = new List<KeyValuePair<string, string>>();   // the output devices a mode can set: name in Windows, what to call it
     List<ModeRow> modes = new List<ModeRow>();
     ComboBox defaultMode;
-    TextBox lowBattery, overlaySec, keepAwake, pulseSec, chargedLevel;
+    TextBox lowBattery, overlaySec, keepAwake, pulseSec, chargedLevel, cableHours;
     ComboBox overlayPos;
     static readonly string[] Corners = { "bottom-right", "bottom-center", "bottom-left", "top-right", "top-center", "top-left" };
     CheckBox chargedNotice, autoStart, noteGg, noteGhub;
@@ -1824,6 +2086,8 @@ class SettingsPage : Panel
         chargedNotice = Ui.MakeCheck("Note when charged to", c.ChargedNotice);
         chargedLevel = Ui.MakeText(c.ChargedLevel.ToString(), 60);
         top.Add(Ui.MakeRow(32, chargedNotice, 18, chargedLevel, 300, Ui.MakeLabel("%  (100 = when full)", true, Ui.F85), 368));
+        cableHours = Ui.MakeText(Num(c.CableReminderHours), 60);
+        top.Add(UnitRow("Remind when left on the cable for", cableHours, "hours after charged  (0 = off)"));
         pulseSec = Ui.MakeText(Num(c.ChargePulseSeconds), 60);
         top.Add(UnitRow("Charging pulse on the tray icon", pulseSec, "seconds  (0 = steady)"));
 
@@ -2177,7 +2441,7 @@ class SettingsPage : Panel
         // Mouse: the onboard slot. Slots the mouse has switched off are left out, except the one this mode already uses.
         r.Mouse = Ui.MakeCombo(96, delegate(int i) { return i >= 1 && i < r.Slots.Count ? a.MouseDetail(r.Slots[i]) : ""; }); r.Mouse.Location = new Point(X, Y2);
         r.Mouse.Items.Add("Don't change"); r.Slots.Add(0);
-        for (int i = 1; i <= 5; i++) if (i == mouse || a.SlotInUse(i)) { r.Mouse.Items.Add("Slot " + i); r.Slots.Add(i); }
+        for (int i = 1; i <= 5; i++) if (i == mouse || a.SlotInUse(i)) { r.Mouse.Items.Add(a.MouseName(i)); r.Slots.Add(i); }
         r.Mouse.SelectedIndex = Math.Max(0, r.Slots.IndexOf(mouse));
         r.MouseInfo.SetBounds(X + 96 + 8, Y2 - 3, card.Width - (X + 96 + 8) - 8, 30);
 
@@ -2300,8 +2564,8 @@ class SettingsPage : Panel
     // Checks and writes the general options. Returns the message to show, or null if an entry needs fixing.
     string SaveGeneral()
     {
-        double overlay, awake, pulseS;
-        if (!ReadNumber(overlaySec, "Switch note", out overlay) || !ReadNumber(keepAwake, "Keep awake", out awake) || !ReadNumber(pulseSec, "Charging pulse", out pulseS)) return null;
+        double overlay, awake, pulseS, cableH;
+        if (!ReadNumber(cableHours, "Cable reminder", out cableH) || !ReadNumber(overlaySec, "Switch note", out overlay) || !ReadNumber(keepAwake, "Keep awake", out awake) || !ReadNumber(pulseSec, "Charging pulse", out pulseS)) return null;
         int level;
         if (!int.TryParse(chargedLevel.Text.Trim(), out level) || level < 1 || level > 100) { ShowStatus("Charged level: a whole number from 1 to 100.", true); chargedLevel.Focus(); return null; }
         var low = new List<int>();
@@ -2321,6 +2585,7 @@ class SettingsPage : Panel
         Config.SaveSetting(path, "charge_pulse_seconds", Num(pulseS));
         Config.SaveSetting(path, "charged_notice", chargedNotice.Checked ? "on" : "off");
         Config.SaveSetting(path, "charged_level", level.ToString());
+        Config.SaveSetting(path, "cable_reminder_hours", Num(cableH));
         Config.SaveSetting(path, "note_gg", noteGg.Checked ? "on" : "off");
         Config.SaveSetting(path, "note_ghub", noteGhub.Checked ? "on" : "off");
         if (autoStart.Checked != autoStartWas) a.SetAutoStart(autoStart.Checked);
@@ -2359,9 +2624,8 @@ class SettingsPage : Panel
         }
         foreach (KeyValuePair<string, string> n in otherOutNames) named.Add(n.Key + " -> " + n.Value);
         Config.SaveSetting(path, "output_names", string.Join("; ", named.ToArray()));
-        // The order as listed, then the devices that were in it before and are not there now.
-        var order = outNames.ConvertAll(delegate(KeyValuePair<string, TextBox> n) { return Config.CleanName(n.Key); });
-        foreach (string was in a.Cfg().OutputOrder) if (!order.Exists(delegate(string o) { return Config.SameOut(o, was); })) order.Add(was);
+        // The order as listed; devices that were in it before and are not there now keep their places among the others.
+        List<string> order = Config.MergeOrder(a.Cfg().OutputOrder, outNames.ConvertAll(delegate(KeyValuePair<string, TextBox> n) { return n.Key; }));
         Config.SaveSetting(path, "output_order", string.Join("; ", order.ToArray()));
         // Hidden: those switched off here, and those hidden before that are not there now.
         var hidden = new List<string>();

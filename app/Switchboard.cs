@@ -460,6 +460,7 @@ class Config
     public double KeepAwakeMinutes = 20;                 // 0 = off
     public bool ChargedNotice = true;
     public int ChargedLevel = 100;                       // percent at which a charging device counts as charged
+    public double CableReminderHours = 1;                // remind once when a charged device is still on the cable this long after; 0 = never
     public double ChargePulseSeconds = 3;               // 0 = a steady charging cap
     public int WinLockMask = 0;                          // bit n = lock the Windows key while keyboard profile n+1 is active
     // The status widget: a small always-on-top pane. Shown or hidden from the tray panel; the rest is on the Settings page.
@@ -517,6 +518,20 @@ class Config
         public int GetHashCode(string s) { return CleanName(s).ToUpperInvariant().GetHashCode(); }
     }
     public static readonly NameComparer DeviceNames = new NameComparer();
+    // The saved order brought up to date with the devices on screen, in the order they were put there. Those devices share out the places
+    // they had between them, so a device that is not there just now (its program closed, or unplugged) keeps its place among the others
+    // instead of dropping to the end. Devices that had no place yet follow.
+    public static List<string> MergeOrder(List<string> saved, List<string> shown)
+    {
+        var result = new List<string>(); int next = 0;
+        foreach (string s in saved)
+        {
+            if (shown.Exists(delegate(string q) { return SameOut(q, s); })) { if (next < shown.Count) result.Add(CleanName(shown[next++])); }
+            else if (!result.Exists(delegate(string r) { return SameOut(r, s); })) result.Add(s);
+        }
+        while (next < shown.Count) result.Add(CleanName(shown[next++]));
+        return result;
+    }
     public void SortOutputs(List<KeyValuePair<string, string>> devices)   // id and name
     {
         var sorted = new List<KeyValuePair<string, string>>();
@@ -597,6 +612,10 @@ charged_notice = on
 # At 100 the keyboard and mouse notify when they report that charging has finished.
 # The keyboard's reading is approximate while charging, and it has none in cable mode, where it notifies when charging finishes.
 charged_level = 100
+
+# Remind once when a device is still on the cable this many hours after it was charged (to charged_level, or full):
+# a battery that sits full for long wears faster. 0 turns this off.
+cable_reminder_hours = 1
 
 # The white cap on a charging battery's gauge fades in and out; one full cycle takes this many seconds. 0 keeps it steady.
 charge_pulse_seconds = 3
@@ -782,6 +801,7 @@ Gamepad = keyboard 3
                     break;
                 case "charged_notice": c.ChargedNotice = val.ToLowerInvariant() != "off" && val != "0"; break;
                 case "charged_level": if (int.TryParse(val, out n) && n >= 1 && n <= 100) c.ChargedLevel = n; break;
+                case "cable_reminder_hours": if (double.TryParse(val, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out d) && d >= 0) c.CableReminderHours = d; break;
                 case "charge_pulse_seconds": if (double.TryParse(val, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out d) && d >= 0) c.ChargePulseSeconds = d; break;
                 case "overlay_position": { string pos = val.ToLowerInvariant(); if (Array.IndexOf(new string[] { "top-left", "top-center", "top-right", "bottom-left", "bottom-center", "bottom-right" }, pos) >= 0) c.OverlayPosition = pos; break; }
                 case "overlay_seconds": if (double.TryParse(val, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out d)) c.OverlaySeconds = d; break;
@@ -1026,8 +1046,8 @@ class DarkMenuRenderer : ToolStripProfessionalRenderer
     }
 }
 
-// Battery levels over time for each device (0 = keyboard, 1 = mouse, 2 = headset), kept in battery-history.csv beside the exe,
-// so that the window can say roughly how long a charge lasts. A line is added only when a level or the cable state changes.
+// Battery levels over time for each device (0 = keyboard, 1 = mouse, 2 = headset), kept in battery-history.csv beside the exe
+// (all of it, from 2026-12-10; until then a month), so that the window can say roughly how long a charge lasts. A line is added only when a level or the cable state changes.
 class BatteryHistory
 {
     struct Sample { public DateTime T; public int Pct; public bool Plugged; }
@@ -1041,18 +1061,16 @@ class BatteryHistory
         try
         {
             if (!File.Exists(path)) return;
-            DateTime keepFrom = DateTime.Now.AddDays(-30);
-            var kept = new List<string>();
+            // Everything is kept (about 2 MB a year), for the history view's longer ranges and for watching the batteries age.
             foreach (string line in File.ReadAllLines(path))
             {
                 string[] f = line.Split(',');
                 int d, pct; DateTime t;
                 if (f.Length != 4 || !int.TryParse(f[0], out d) || d < 0 || d > 2 || !int.TryParse(f[2], out pct)) continue;
-                if (!DateTime.TryParseExact(f[1], Stamp, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out t) || t < keepFrom) continue;
+                if (!DateTime.TryParseExact(f[1], Stamp, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out t)) continue;
                 var s = new Sample(); s.T = t; s.Pct = pct; s.Plugged = f[3] == "1";
-                dev[d].Add(s); kept.Add(line);
+                dev[d].Add(s);
             }
-            File.WriteAllLines(path, kept.ToArray());   // drops anything older than a month
         }
         catch { }
     }
@@ -1060,6 +1078,14 @@ class BatteryHistory
     public void Record(int d, int pct, bool plugged)
     {
         if (pct < 0 || pct > 100) return;
+        Add(d, pct, plugged);
+    }
+
+    // Off the cable with the level not known (the headset unplugged while off): a line with level -1, which ends the charge.
+    public void RecordUnknown(int d) { Add(d, -1, false); }
+
+    void Add(int d, int pct, bool plugged)
+    {
         List<Sample> list = dev[d];
         if (list.Count > 0 && list[list.Count - 1].Pct == pct && list[list.Count - 1].Plugged == plugged) return;
         var s = new Sample(); s.T = DateTime.Now; s.Pct = pct; s.Plugged = plugged;
@@ -1067,9 +1093,188 @@ class BatteryHistory
         try { File.AppendAllText(path, d + "," + s.T.ToString(Stamp) + "," + pct + "," + (plugged ? "1" : "0") + Environment.NewLine); } catch { }
     }
 
-    // When the device's level or cable state last changed, as far as the file goes back; DateTime.MinValue if never.
-    public DateTime LastSample(int d) { return dev[d].Count > 0 ? dev[d][dev[d].Count - 1].T : DateTime.MinValue; }
-    public int LastLevel(int d) { return dev[d].Count > 0 ? dev[d][dev[d].Count - 1].Pct : -1; }
+    // When the device last gave a level off the cable, as far as the file goes back; DateTime.MinValue if never. (For the headset, the
+    // time it was last on: lines on the cable or with no level can be written while it is off.)
+    public DateTime LastSample(int d) { for (int i = dev[d].Count - 1; i >= 0; i--) if (dev[d][i].Pct >= 0 && !dev[d][i].Plugged) return dev[d][i].T; return DateTime.MinValue; }
+    public bool LastPlugged(int d) { return dev[d].Count > 0 && dev[d][dev[d].Count - 1].Plugged; }
+    public int LastLevel(int d) { for (int i = dev[d].Count - 1; i >= 0; i--) if (dev[d][i].Pct >= 0) return dev[d][i].Pct; return -1; }
+
+    // The last `days` days for the battery history view: the level on battery (smoothed, as the readings wobble by a point or two),
+    // the charges, and the drain over each stretch on battery. Short stretches off the cable (under ten minutes) count as part of the charge.
+    public BatteryReport Report(int d, int days)
+    {
+        var r = new BatteryReport(); DateTime now = DateTime.Now; r.End = now; r.Start = now;
+        List<Sample> l = days > 0 ? dev[d].FindAll(delegate(Sample s) { return s.T >= now.AddDays(-days); }) : dev[d];   // 0 = all of it
+        if (l.Count == 0) return r;
+        r.Start = l[0].T;
+        double binHours = Math.Max(2, (now - r.Start).TotalHours / 300);   // the smoothing: two hours, or wider over long ranges
+        // Runs of readings with the same cable state: [first, last] indexes. A rise of 3 points or more on battery is a charge we did
+        // not see (as DrainPerDay takes it), so it starts a new run too, and the line is not drawn across it.
+        var runs = new List<int[]>();
+        for (int i = 0; i < l.Count; i++)
+        {
+            bool unseen = i > 0 && !l[i].Plugged && !l[i - 1].Plugged && l[i - 1].Pct >= 0 && l[i].Pct >= l[i - 1].Pct + 3;
+            // Counted as charging only when clearly more than the wobble, over a gap long enough to charge in.
+            if (unseen && l[i].Pct >= l[i - 1].Pct + 10 && (l[i].T - l[i - 1].T).TotalMinutes >= 30) r.Unseen += l[i].Pct - l[i - 1].Pct;
+            if (runs.Count > 0 && l[runs[runs.Count - 1][0]].Plugged == l[i].Plugged && !unseen) runs[runs.Count - 1][1] = i;
+            else runs.Add(new int[] { i, i });
+        }
+        Func<int, DateTime> runEnd = delegate(int k) { return k + 1 < runs.Count ? l[runs[k + 1][0]].T : now; };
+        for (int k = 1; k + 1 < runs.Count; k++)   // a blip off the cable inside a charge
+            if (!l[runs[k][0]].Plugged && l[runs[k - 1][0]].Plugged && l[runs[k + 1][0]].Plugged && (runEnd(k) - l[runs[k][0]].T).TotalMinutes < 10)
+            {
+                runs[k - 1][1] = runs[k + 1][1]; runs.RemoveRange(k, 2); k--;
+            }
+        for (int k = 0; k < runs.Count; k++)
+        {
+            int a = runs[k][0], b = runs[k][1]; DateTime from = l[a].T, to = runEnd(k);
+            if (l[a].Plugged)
+            {
+                var c = new BatteryReport.Charge(); c.From = from; c.To = to; c.Ongoing = k == runs.Count - 1;
+                c.FromPct = a > 0 && !l[a - 1].Plugged && l[a - 1].Pct >= 0 ? l[a - 1].Pct : l[a].Pct;
+                c.ToPct = -1;
+                if (!c.Ongoing)   // the level a quarter of an hour after unplugging, as EndLift takes it; else the first one known after (the headset switched on later)
+                {
+                    int first = -1, settled = -1;
+                    for (int j = runs[k + 1][0]; j <= runs[k + 1][1]; j++)
+                    {
+                        if (l[j].Pct < 0) continue;
+                        if (first < 0) first = l[j].Pct;
+                        if (l[j].T <= to.AddMinutes(15) && (l[j].T - to).TotalSeconds >= 10) settled = l[j].Pct;
+                    }
+                    c.ToPct = settled >= 0 ? settled : first;
+                }
+                r.Charges.Add(c);
+                continue;
+            }
+            // On battery: the first ten seconds after a charge can still read high. Then the median of each two-hour bin.
+            // Lines with level -1 (not known: the headset unplugged while off) only mark where the charge ended.
+            var seg = new List<KeyValuePair<DateTime, int>>();
+            int s0 = a; if (k > 0 && l[runs[k - 1][0]].Plugged) while (s0 < b && (l[s0].T - from).TotalSeconds < 10) s0++;
+            int lastKnown = -1;
+            for (int i = s0; i <= b; )
+            {
+                DateTime binEnd = l[i].T.AddHours(binHours); var pcts = new List<int>(); long ticks = 0; int j = i;
+                for (; j <= b && l[j].T < binEnd; j++) { if (l[j].Pct < 0) continue; pcts.Add(l[j].Pct); ticks += l[j].T.Ticks / pcts.Count - ticks / pcts.Count; }
+                if (pcts.Count > 0)
+                {
+                    pcts.Sort();
+                    seg.Add(new KeyValuePair<DateTime, int>(new DateTime(ticks), pcts[pcts.Count / 2]));
+                }
+                i = j;
+            }
+            for (int i = b; i >= s0; i--) if (l[i].Pct >= 0) { lastKnown = l[i].Pct; break; }
+            if (lastKnown < 0) continue;
+            if (seg.Count > 0 && l[s0].Pct >= 0) seg[0] = new KeyValuePair<DateTime, int>(l[s0].T, seg[0].Value);   // the line starts at the first reading
+            seg.Add(new KeyValuePair<DateTime, int>(to, lastKnown));
+            r.Lines.Add(seg);
+            // The drain over the stretch, from twenty minutes after a charge (as DrainPerDay counts it) to its end.
+            DateTime settle = k > 0 ? from.AddMinutes(20) : from; int startPct = -1; DateTime startT = settle;
+            for (int i = a; i <= b; i++) { if (l[i].Pct < 0) continue; if (l[i].T <= settle) startPct = l[i].Pct; else { if (startPct < 0) { startPct = l[i].Pct; startT = l[i].T; } break; } }
+            if (startPct < 0) continue;
+            var st = new BatteryReport.Stretch(); st.From = startT; st.To = to; st.FromPct = startPct; st.ToPct = lastKnown;
+            double hours = (to - startT).TotalHours;
+            st.PerDay = hours >= 8 && startPct >= st.ToPct ? (startPct - st.ToPct) / hours * 24 : -1;
+            r.Stretches.Add(st);
+        }
+        return r;
+    }
+
+    // Percent per hour gained in past charges, oldest first, for estimating the level of a headset that charges while off. A charge counts
+    // from the level when it was plugged in to the last reading on the cable below 95% (it was switched on while charging), or else to the
+    // first level known after unplugging (switched on later), if that is below 95%: near full the charging slows, and a charge left until
+    // full says nothing of when it got there. At least 5 points over at least 10 minutes.
+    public List<double> ChargeRates(int d)
+    {
+        var rates = new List<double>(); List<Sample> l = dev[d];
+        for (int a = 0; a < l.Count; a++)
+        {
+            if (!l[a].Plugged || (a > 0 && l[a - 1].Plugged)) continue;   // a: the first line of a charge
+            int b = a; while (b + 1 < l.Count && l[b + 1].Plugged) b++;
+            int from = l[a].Pct; DateTime t0 = l[a].T;
+            if (from < 0) continue;
+            int to = -1; DateTime t1 = t0;
+            for (int j = b; j > a; j--) if (l[j].Pct > from && l[j].Pct < 95) { to = l[j].Pct; t1 = l[j].T; break; }
+            if (to < 0 && b + 1 < l.Count)
+            {
+                for (int j = b + 1; j < l.Count && !l[j].Plugged; j++) if (l[j].Pct >= 0) { if (l[j].Pct < 95) { to = l[j].Pct; t1 = l[b + 1].T; } break; }
+            }
+            double hours = (t1 - t0).TotalHours;
+            if (to >= from + 5 && hours >= 1 / 6.0) rates.Add((to - from) / hours);
+            a = b;
+        }
+        return rates;
+    }
+
+    // Percent per hour gained in the charges of the last 90 days as the history view lists them (level before plugging in to the settled
+    // level after, over the time on the cable), oldest first: for the keyboard and the mouse. Charges that ended at 95% or more are left
+    // out, as in ChargeRates. At least 5 points over at least 10 minutes.
+    public List<double> SeenChargeRates(int d)
+    {
+        var rates = new List<double>();
+        foreach (BatteryReport.Charge c in Report(d, 90).Charges)
+        {
+            double hours = (c.To - c.From).TotalHours;
+            if (!c.Ongoing && c.ToPct >= c.FromPct + 5 && c.ToPct < 95 && hours >= 1 / 6.0) rates.Add((c.ToPct - c.FromPct) / hours);
+        }
+        return rates;
+    }
+
+    // Percent lost per hour of use over the last two weeks, for the headset, which gives readings only while it is on. A line is added
+    // only when the level changes, so two readings on battery up to two hours apart count as time in use, and a longer gap as time
+    // switched off. Rough: the time in use after a session's last change is not counted. 0 when there is too little to go on.
+    public double DrainPerHourOn(int d)
+    {
+        DateTime cutoff = DateTime.Now.AddDays(-14); double drop = 0, hours = 0; List<Sample> l = dev[d];
+        for (int i = 1; i < l.Count; i++)
+        {
+            Sample a = l[i - 1], b = l[i];
+            if (b.T < cutoff || a.Plugged || b.Plugged || a.Pct < 0 || b.Pct < 0) continue;
+            double h = (b.T - a.T).TotalHours;
+            if (h > 2 || b.Pct >= a.Pct + 3) continue;   // switched off in between, or charged without our seeing it
+            drop += a.Pct - b.Pct; hours += h;
+        }
+        return drop >= 5 && hours >= 3 ? drop / hours : 0;
+    }
+
+    // The charge going on now: the last level read on the cable and when it got there (lines are added only on a change). That is the
+    // plug-in itself for a headset plugged in while off, or its last reading if it was switched off partway through the charge.
+    // False when the device is not on the cable by the history.
+    public bool LastOnCable(int d, out DateTime t, out int pct)
+    {
+        t = DateTime.MinValue; pct = -1; List<Sample> l = dev[d];
+        if (l.Count == 0 || !l[l.Count - 1].Plugged) return false;
+        t = l[l.Count - 1].T; pct = l[l.Count - 1].Pct;
+        return pct >= 0;
+    }
+
+    // How far the charger still lifted the reading at the end of recent charges: the last reading on the cable less the level
+    // a quarter of an hour after unplugging (the first ten seconds are left out, they can still read high). Averaged over the
+    // last three charges of twenty minutes or more; pct is the average last reading on the cable. False when there are none.
+    public bool EndLift(int d, out double lift, out double pct)
+    {
+        lift = pct = 0; int n = 0;
+        List<Sample> l = dev[d];
+        for (int i = l.Count - 1; i > 0 && n < 3; i--)
+        {
+            if (!l[i - 1].Plugged || l[i].Plugged) continue;   // l[i] is the first reading off the cable
+            Sample end = l[i - 1]; DateTime off = l[i].T, upTo = off.AddMinutes(15);
+            int s = i - 1; while (s > 0 && l[s - 1].Plugged) s--;
+            if ((end.T - l[s].T).TotalMinutes < 20 || end.Pct <= 20 || end.Pct >= 100) continue;
+            int settled = -1; bool replugged = false; int j;
+            for (j = i; j < l.Count && l[j].T <= upTo; j++)
+            {
+                if (l[j].Plugged) { replugged = true; break; }
+                if ((l[j].T - off).TotalSeconds >= 10 && l[j].Pct >= 0) settled = l[j].Pct;
+            }
+            if (replugged || settled < 0 || (j >= l.Count && DateTime.Now < upTo)) continue;
+            int lp = end.Pct - settled;
+            if (lp < 3 || lp > 30) continue;   // e.g. cable mode, where the level is not measured
+            lift += lp; pct += end.Pct; n++;
+        }
+        if (n == 0) return false;
+        lift /= n; pct /= n; return true;
+    }
 
     // Percent lost per day on battery over the last two weeks, by the clock (so nights and time switched off count too).
     // 0 when there is too little to go on. Each stretch on battery counts from start to end, so a reading that wobbles
@@ -1082,6 +1287,7 @@ class BatteryHistory
         bool open = false, wasPlugged = false; int startPct = 0, lastPct = 0, held = -1; DateTime startT = now, lastT = now;
         foreach (Sample s in dev[d])
         {
+            if (s.Pct < 0) continue;   // level not known (headset unplugged while off): the next reading settles it
             if (s.Plugged || (open && s.Pct >= lastPct + 3))   // on the cable, or it rose without our seeing a cable: the stretch ends
             {
                 if (open && lastT > startT && startPct >= lastPct) { drop += startPct - lastPct; hours += (lastT - startT).TotalHours; }
@@ -1101,6 +1307,30 @@ class BatteryHistory
         }
         if (open && lastT > startT && startPct >= lastPct) { drop += startPct - lastPct; hours += (lastT - startT).TotalHours; }
         return drop >= 2 && hours >= 8 ? drop / hours * 24 : 0;
+    }
+}
+
+// One device's battery history as the history view draws it (BatteryHistory.Report).
+class BatteryReport
+{
+    public class Charge { public DateTime From, To; public int FromPct, ToPct; public bool Ongoing; }     // ToPct: settled level after unplugging, -1 while still on the cable
+    public class Stretch { public DateTime From, To; public int FromPct, ToPct; public double PerDay; }    // PerDay -1: too short to say
+    public DateTime Start, End;
+    public List<List<KeyValuePair<DateTime, int>>> Lines = new List<List<KeyValuePair<DateTime, int>>>();   // the level on battery, one line per stretch
+    public List<Charge> Charges = new List<Charge>();
+    public List<Stretch> Stretches = new List<Stretch>();
+    public double PerDay;            // the drain the time-left figure uses (last two weeks), 0 when not enough history
+    public double PerHourOn;         // the headset: the drain per hour of use instead (BatteryHistory.DrainPerHourOn), 0 when not known
+    public bool Rough;               // the headset: readings only while it is on
+    public int Unseen;               // points gained on battery without a charge being seen (the headset charging while off)
+    public double Cycles = -1; public DateTime CyclesSince;   // equivalent full charges over all the history, -1 when there is none
+
+    // Every point charged (seen charges, to the level after they settled, and unseen ones) over 100.
+    public double ChargedCycles()
+    {
+        int pts = Unseen;
+        foreach (Charge c in Charges) if (c.ToPct > c.FromPct) pts += c.ToPct - c.FromPct;
+        return pts / 100.0;
     }
 }
 
@@ -1138,6 +1368,19 @@ class Hub : Form
     // Working from the voltage also carries the estimate past the point where the firmware's own figure sticks at 100.
     // kbChargeOffset is the same idea in percentage points, for firmware too old to report the voltage.
     int kbLiftMv = 110, kbChargeOffset = 15, plugBase = -1, plugBaseMv = -1; DateTime plugAt = DateTime.MinValue;
+    // The lift is not constant: it shrinks as charging slows (about 20 points at plug-in, 15-16 by the end of the charges on record).
+    // So the lift measured at plug-in (at raw reading startRawMv) is narrowed in a straight line to the end-of-charge lift learnt
+    // from earlier unplugs (endLiftMv, at raw reading endRawMv) and held there above it. -1 = not known: the plug-in lift throughout.
+    int startRawMv = -1, endLiftMv = -1, endRawMv = -1; bool liftLogged = true;
+
+    int LiftAt(int mv)
+    {
+        if (startRawMv < 0 || endLiftMv < 0 || endRawMv <= startRawMv || endLiftMv >= kbLiftMv || mv <= startRawMv) return kbLiftMv;
+        if (mv >= endRawMv) return endLiftMv;
+        return kbLiftMv - (kbLiftMv - endLiftMv) * (mv - startRawMv) / (endRawMv - startRawMv);
+    }
+
+    static int MvFromPercent(double pct) { return (int)Math.Round(3500 + (pct - 20) * 600 / 80); }   // the firmware's line, the other way round (20-100%)
 
     static int PercentFromMv(int mv)
     {
@@ -1151,7 +1394,7 @@ class Hub : Form
         get
         {
             if (chargeState != 1 || !usbPower || onCable || battery < 0 || battery > 100) return battery;
-            int est = fwVersion >= 2 && millivolts > 0 ? PercentFromMv(millivolts - kbLiftMv) : Math.Max(0, battery - kbChargeOffset);
+            int est = fwVersion >= 2 && millivolts > 0 ? PercentFromMv(millivolts - LiftAt(millivolts)) : Math.Max(0, battery - kbChargeOffset);
             if (plugBase >= 0 && plugBase <= 100) est = Math.Max(est, plugBase);   // charging does not lower it below where it was when plugged in
             return Math.Min(est, battery);                                          // nor is the estimate ever above the raw reading
         }
@@ -1171,6 +1414,47 @@ class Hub : Form
     // SteelSeries Arctis Nova 7 Gen 2 headset, through its USB dongle. Status query B0 is answered with
     // B0 <?> <battery percent> <state: 0 = headset off (battery is then the last known), 1 = charging, 3 = on>. SteelSeries GG polls the same way, and we see its replies too.
     const string HeadsetId = "vid_1038&pid_227e";
+    // The headset itself shows up as this device while its USB cable is plugged into this PC, switched on or off. It does not report
+    // its battery (GG shows none either), but it says when a charge starts and ends while the headset is off and the dongle cannot tell.
+    const string HeadsetCableId = "vid_1038&pid_227c";
+    bool hsCable;
+    bool HsCharging { get { return hsState == 1 || (hsState == 0 && hsCable); } }   // on, charging; or off on the cable, where it charges without saying so
+
+    // Off on the cable the headset cannot be read, so its level is estimated: the last level read on the cable plus the time since at the
+    // median rate of its last five charges (BatteryHistory.ChargeRates), once there are two. -1 when not estimated; rates: how many there are.
+    // A single rate reads a little high near full, where charging slows; past 100 it is just full.
+    const int HsRatesNeeded = 2;
+    int HsEstimate(out int rates)
+    {
+        double rate = ChargeRate(2, out rates);
+        DateTime t; int pct;
+        if (!(hsState == 0 && hsCable) || rate <= 0 || !history.LastOnCable(2, out t, out pct)) return -1;
+        return (int)Math.Min(100, Math.Round(pct + rate * (DateTime.Now - t).TotalHours));
+    }
+
+    // Percent per hour a device charges at: the median of its last five usable charges, -1 until there are two. count: how many there are.
+    double ChargeRate(int d, out int count)
+    {
+        List<double> r = d == 2 ? history.ChargeRates(2) : history.SeenChargeRates(d); count = r.Count;
+        if (r.Count < HsRatesNeeded) return -1;
+        List<double> last = r.GetRange(Math.Max(0, r.Count - 5), Math.Min(5, r.Count)); last.Sort();
+        return last.Count % 2 == 1 ? last[last.Count / 2] : (last[last.Count / 2 - 1] + last[last.Count / 2]) / 2;
+    }
+
+    // "About 55 min to 90%  ·  19% an hour" for a charging device: the time to the charged level, or past it to full, at ChargeRate.
+    // One flat rate, so the last stretch to full, where charging slows, comes out a little short. "" when there is no rate to go by.
+    string UntilCharged(int d, int percent, bool withRate)
+    {
+        int n; double rate = ChargeRate(d, out n);
+        if (rate <= 0 || percent < 0 || percent >= 100) return "";
+        int target = percent < cfg.ChargedLevel ? cfg.ChargedLevel : 100;
+        double mins = (target - percent) / rate * 60;
+        if (mins >= 10) mins = Math.Round(mins / 5) * 5;
+        string t = mins < 60 ? Math.Max(1, Math.Round(mins)) + " min" : (int)(mins / 60) + " h" + ((int)(mins % 60) > 0 ? " " + ((int)(mins % 60)).ToString("00") : "");
+        return "About " + t + " to " + (target == 100 ? "full" : target + "%") + (withRate ? "  ·  " + Math.Round(rate) + "% an hour" : "");
+    }
+    int HsShown { get { int n, e = HsEstimate(out n); return e >= 0 ? e : hsBattery; } }   // the level to draw: the estimate while there is one
+    bool HsFull { get { int n; return HsEstimate(out n) >= 100; } }   // off on the cable and full by the estimate: no longer shown as charging
     List<Link> headsets = new List<Link>();
     List<Link> hsEvents = new List<Link>();   // the dongle's other interface, on which it says of its own accord when the ChatMix dial is turned
     // The headset's ChatMix dial and Sonar's mixer levels, for the widget and the tray panel; only asked for while one of them shows them.
@@ -1287,11 +1571,17 @@ class Hub : Form
     {
         ticksSinceScan = 0;
         links.RemoveAll(delegate(Link l) { if (l.Dead) { l.Close(); return true; } return false; });
+        bool hadMouse = mice.Exists(delegate(Link l) { return l.Feat != 0; });   // a link the mouse has answered on
         mice.RemoveAll(delegate(Link l) { if (l.Dead) { l.Close(); return true; } return false; });
+        // The receiver or cable the mouse answered on is gone: its last battery level is no longer a reading, so the mouse shows as not found
+        // (or as not replying, if another Logitech link remains) until it answers again.
+        if (hadMouse && !mice.Exists(delegate(Link l) { return l.Feat != 0; })) { mouseBattery = -1; mouseCharge = 0; Log("mouse link gone"); }
         headsets.RemoveAll(delegate(Link l) { if (l.Dead) { l.Close(); return true; } return false; });
         hsEvents.RemoveAll(delegate(Link l) { if (l.Dead) { l.Close(); return true; } return false; });
+        bool cable = false;
         foreach (string path in Native.HidPaths())
         {
+            if (path.IndexOf(HeadsetCableId, StringComparison.OrdinalIgnoreCase) >= 0) { cable = true; continue; }
             if (path.IndexOf(HeadsetId, StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 if (headsets.Exists(delegate(Link l) { return string.Equals(l.Path, path, StringComparison.OrdinalIgnoreCase); })) continue;
@@ -1320,6 +1610,7 @@ class Hub : Form
                 if (link.IsCable) Probe(link);
             }
         }
+        if (cable != hsCable) { hsCable = cable; Log("headset " + (cable ? "on" : "off") + " the USB cable"); }
         // Plugging or unplugging the mouse's cable moves it between links, so ask them all again.
         lastMousePoll = DateTime.Now;
         foreach (Link l in mice) PollMouse(l);
@@ -1342,7 +1633,8 @@ class Hub : Form
     // and then from each slot that is switched on. Layout as seen on the PRO X3 Superstrike and checked against G HUB: byte 0 polling-rate
     // index, byte 2 the default DPI step, five-byte DPI steps from byte 4, and from byte 38 three bytes per main button (left, right):
     // actuation x 4, rapid-trigger sensitivity x 4 plus 1 when on, click haptics x 4.
-    class MouseSlot { public bool Enabled, Known, Clicks; public int Hz, Dpi; public int[] Act = new int[2], Haptic = new int[2], Rapid = new int[2]; }   // Rapid: the rapid-trigger sensitivity, 0 = off
+    // The slot's name, as G HUB writes it, is 24 UTF-16 characters from byte 0xA0; G HUB's own placeholder there is PROFILE_NAME_DEFAULT.
+    class MouseSlot { public bool Enabled, Known, Clicks; public int Hz, Dpi; public string Name = ""; public int[] Act = new int[2], Haptic = new int[2], Rapid = new int[2]; }   // Rapid: the rapid-trigger sensitivity, 0 = off
     MouseSlot[] slots = new MouseSlot[6];   // 1 to 5
     byte[][] slotRaw = new byte[6][];
     List<int> slotQueue = new List<int>();   // sector * 256 + offset still to read; the first is the one asked for
@@ -1351,7 +1643,7 @@ class Hub : Form
     void ReadSlots(Link l)
     {
         slotLink = l; slotQueue.Clear(); slotQueue.Add(0); slotQueue.Add(16);
-        for (int i = 1; i <= 5; i++) { slots[i] = new MouseSlot(); slotRaw[i] = new byte[48]; }
+        for (int i = 1; i <= 5; i++) { slots[i] = new MouseSlot(); slotRaw[i] = new byte[0xD0]; }
         AskSlot();
     }
 
@@ -1375,13 +1667,13 @@ class Hub : Form
                 int hi = p[4 + i * 4], lo = p[5 + i * 4];
                 if (hi != 0 || lo < 1 || lo > 5) continue;
                 slots[lo].Enabled = p[6 + i * 4] == 1;
-                if (slots[lo].Enabled) { slotQueue.Add(lo << 8); slotQueue.Add(lo << 8 | 16); slotQueue.Add(lo << 8 | 32); }
+                if (slots[lo].Enabled) { slotQueue.Add(lo << 8); slotQueue.Add(lo << 8 | 16); slotQueue.Add(lo << 8 | 32); slotQueue.Add(lo << 8 | 0xA0); slotQueue.Add(lo << 8 | 0xB0); slotQueue.Add(lo << 8 | 0xC0); }
             }
         }
         else
         {
             Array.Copy(p, 4, slotRaw[sector], offset, 16);
-            if (offset == 32) ParseSlot(sector);
+            if (offset == 0xC0) ParseSlot(sector);
         }
         if (slotQueue.Count > 0) AskSlot(); else UpdateTray();
     }
@@ -1400,8 +1692,11 @@ class Hub : Form
             if (act == 0 || act > 40 || act % 4 != 0 || rapid > 41 || haptic > 40 || haptic % 4 != 0) s.Clicks = false;   // not this layout: say nothing about clicks
             s.Act[b] = act / 4; s.Rapid[b] = (rapid & 1) != 0 ? rapid / 4 : 0; s.Haptic[b] = haptic / 4;
         }
+        string name = System.Text.Encoding.Unicode.GetString(r, 0xA0, 48);
+        int end = name.IndexOfAny(new char[] { '\0', '￿' }); if (end >= 0) name = name.Substring(0, end);
+        s.Name = name == "PROFILE_NAME_DEFAULT" ? "Default" : name.Trim();
         s.Known = true;
-        Log("mouse slot " + n + ": " + SlotText(n, true));
+        Log("mouse slot " + n + " (" + SlotName(n) + "): " + SlotText(n, true));
     }
 
     // "Actuation 2 / 3  .  rapid trigger 1 / 0  .  haptics 2 / 2" (left / right button, rapid trigger 0 = off), or "Actuation 5  .  rapid trigger off  .  haptics 3".
@@ -1414,6 +1709,13 @@ class Hub : Form
         if (s.Act[0] != s.Act[1] || s.Rapid[0] != s.Rapid[1] || s.Haptic[0] != s.Haptic[1])
             return "Actuation " + s.Act[0] + " / " + s.Act[1] + "  ·  rapid trigger " + s.Rapid[0] + " / " + s.Rapid[1] + "  ·  haptics " + s.Haptic[0] + " / " + s.Haptic[1];
         return "Actuation " + s.Act[0] + "  ·  rapid trigger " + (s.Rapid[0] > 0 ? s.Rapid[0].ToString() : "off") + "  ·  haptics " + s.Haptic[0];
+    }
+
+    // The slot's name from the mouse, or "Slot 2" when it has none or it has not been read yet.
+    string SlotName(int n)
+    {
+        MouseSlot s = n >= 1 && n <= 5 ? slots[n] : null;
+        return s != null && s.Name.Length > 0 ? s.Name : "Slot " + n;
     }
 
     // "2000 Hz  .  1200 DPI", with the click settings after it when asked for.
@@ -1639,6 +1941,11 @@ class Hub : Form
             lastHsPoll = DateTime.Now;
             foreach (Link l in headsets) l.Send(0xB0);
         }
+        // Off on the cable the headset's level is only estimated, so there the "charged to" notice goes by the estimate.
+        if (hsState == 0) { int n = 0, est = hsCable ? HsEstimate(out n) : -1; CheckChargeLevel(2, "Headset", hsCable, est >= 0, est, true); }
+        CableReminder(0, "Keyboard", usbPower, chargeState == 2 || levelShown[0]);
+        CableReminder(1, "Mouse", mouseCharge != 0, mouseCharge == 3 || levelShown[1]);
+        CableReminder(2, "Headset", HsCharging, levelShown[2] || HsFull || (hsState == 1 && hsBattery == 100));   // off on the cable with no estimate yet, there is no telling
 
         if (hsEvents.Exists(delegate(Link l) { return l.Dead; }) || links.Exists(delegate(Link l) { return l.Dead; }) || mice.Exists(delegate(Link l) { return l.Dead; }) || headsets.Exists(delegate(Link l) { return l.Dead; }) || (links.Count == 0 && ++ticksSinceScan >= 10)) ScanLinks();
     }
@@ -1706,19 +2013,47 @@ class Hub : Form
             }
             // The keyboard keeps the lock choice in memory only, so send it again whenever it differs (e.g. after a restart).
             if (kbLockMask != cfg.WinLockMask && (DateTime.Now - lastLockSend).TotalSeconds >= 2) SendLock();
+            // Unplugging also reads as "complete" for a moment (the charger stops before USB power is seen to go),
+            // so the notice waits a few seconds and is shown only if the keyboard is still plugged in and complete.
             if (cfg.ChargedNotice && chargeBefore == 1 && chargeState == 2 && !levelShown[0])
-                NoteCharged("Keyboard", 100, false);
+            {
+                if (chargedWait == null)
+                {
+                    chargedWait = new System.Windows.Forms.Timer(); chargedWait.Interval = 5000;
+                    chargedWait.Tick += delegate { chargedWait.Stop(); if (usbPower && chargeState == 2 && !levelShown[0]) NoteCharged("Keyboard", 100, false); };
+                }
+                chargedWait.Stop(); chargedWait.Start();
+            }
         }
         else chargeState = usbPower ? 1 : 0;
         // Plugging in shows how far the charger lifts the reading: the same battery, read just before and in the first minute and a half after.
-        if (!powerBefore && usbPower) { plugAt = DateTime.Now; plugBase = batteryBefore; plugBaseMv = mvBefore; }
+        if (!powerBefore && usbPower)
+        {
+            plugAt = DateTime.Now; plugBase = batteryBefore; plugBaseMv = mvBefore; startRawMv = -1; liftLogged = false;
+            double el, ep;
+            if (history.EndLift(0, out el, out ep)) { endRawMv = MvFromPercent(ep); endLiftMv = (int)Math.Round(el * 600 / 80); }
+            else endRawMv = endLiftMv = -1;
+            Log("plugged in; end-of-charge lift " + (endLiftMv < 0 ? "not known yet" : endLiftMv + " mV at raw " + endRawMv + " mV"));
+        }
         if (powerBefore && !usbPower) { plugBase = -1; plugBaseMv = -1; }
         if (usbPower && chargeState == 1 && !onCable && plugBase >= 0 && (DateTime.Now - plugAt).TotalSeconds <= 90)
         {
             bool first = (DateTime.Now - plugAt).TotalSeconds < 3;   // the first reading replaces the last plug-in's figure; later ones only raise it
             int lift = plugBaseMv > 0 && millivolts > 0 ? millivolts - plugBaseMv : 0, jump = battery < 100 ? battery - plugBase : 0;
-            if (lift > 0 && lift <= 300 && (lift > kbLiftMv || first)) kbLiftMv = lift;
+            if (lift > 0 && lift <= 300 && (lift > kbLiftMv || first)) { kbLiftMv = lift; startRawMv = millivolts; Log("plug-in lift " + lift + " mV at raw " + millivolts + " mV"); }
             if (jump > 0 && jump <= 30 && (jump > kbChargeOffset || first)) kbChargeOffset = jump;
+        }
+        // Once the plug-in lift is settled, keep it: it grows as the battery's internal resistance rises with age, so over months it is
+        // a sign of the battery's health. keyboard-lift.csv: time plugged in, voltage before (mV), lift (mV), level before (%).
+        if (!liftLogged && startRawMv >= 0 && usbPower && (DateTime.Now - plugAt).TotalSeconds > 90)
+        {
+            liftLogged = true;
+            try
+            {
+                File.AppendAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "keyboard-lift.csv"),
+                    plugAt.ToString("yyyy-MM-ddTHH:mm:ss") + "," + plugBaseMv + "," + kbLiftMv + "," + plugBase + Environment.NewLine);
+            }
+            catch { }
         }
         // No battery reading in cable mode: the notice above covers that. Without a voltage to go by, a reading of 100 while still charging
         // is as high as the estimate goes, so it counts as the level being reached.
@@ -1770,7 +2105,7 @@ class Hub : Form
 
     void SendLock() { lastLockSend = DateTime.Now; SendAll(CMD, SETLOCK, (byte)cfg.WinLockMask); }
 
-    DateTime lastCablePoll = DateTime.MinValue, fullSince = DateTime.MinValue; bool chargedShown;
+    DateTime lastCablePoll = DateTime.MinValue, fullSince = DateTime.MinValue; bool chargedShown; System.Windows.Forms.Timer chargedWait;
     void CheckCharged()
     {
         if (!usbPower) { fullSince = DateTime.MinValue; chargedShown = false; return; }
@@ -1787,14 +2122,43 @@ class Hub : Form
     // It must have been seen below the level first, so plugging in a device that is already above it says nothing.
     // Once shown, the device's own "finished charging" notices are skipped until it is unplugged.
     bool[] levelShown = new bool[3], belowLevel = new bool[3];
-    void CheckChargeLevel(int dev, string name, bool plugged, bool charging, int percent)
+    void CheckChargeLevel(int dev, string name, bool plugged, bool charging, int percent, bool estimated = false)
     {
         if (!plugged) { levelShown[dev] = belowLevel[dev] = false; return; }
         if (!charging || percent < 0 || percent > 100) return;
         if (percent < cfg.ChargedLevel) { belowLevel[dev] = true; return; }
         if (!cfg.ChargedNotice || levelShown[dev] || !belowLevel[dev]) return;
         levelShown[dev] = true;
-        NoteCharged(name, percent, true);
+        NoteCharged(name, percent, true, estimated);
+    }
+
+    // A battery that sits full on the cable wears faster, so one reminder per time on the cable, cable_reminder_hours after the device
+    // was charged: it reached charged_level (the "charged to" notice) or reported that charging had finished.
+    DateTime[] chargedSince = new DateTime[3]; bool[] reminded = new bool[3];
+    void CableReminder(int dev, string name, bool plugged, bool charged)
+    {
+        if (!plugged) { chargedSince[dev] = DateTime.MinValue; reminded[dev] = false; return; }
+        if (!charged || cfg.CableReminderHours <= 0 || reminded[dev]) return;
+        if (chargedSince[dev] == DateTime.MinValue) { chargedSince[dev] = DateTime.Now; return; }
+        if ((DateTime.Now - chargedSince[dev]).TotalHours < cfg.CableReminderHours) return;
+        reminded[dev] = true;
+        double mins = (DateTime.Now - chargedSince[dev]).TotalMinutes; int h = (int)Math.Round(mins / 60);
+        var n = new Note(); n.Title = name + " still on the cable"; n.Seconds = 10;
+        n.Detail = "Charged " + (mins < 60 ? Math.Round(mins) + " minutes" : h + (h == 1 ? " hour" : " hours")) + " ago. Unplugging spares the battery";
+        overlay.Post(n);
+        Log(name + " cable reminder");
+        UpdateTray();   // from here until it is unplugged, its state says so too (StillOnCable)
+    }
+
+    // After the reminder, until the device is unplugged, its state on the Devices page, the widget and the tray panel reads
+    // "Still on the cable", in case the note was missed, and its card says how long ago it was charged.
+    bool StillOnCable(DeviceInfo di, int dev)
+    {
+        if (!reminded[dev]) return false;
+        double mins = (DateTime.Now - chargedSince[dev]).TotalMinutes;
+        di.State = "Still on the cable"; di.StateKind = 3;
+        di.Add("Charged", (mins < 60 ? Math.Round(mins) + " min" : Math.Round(mins / 60) + " h") + " ago  ·  unplug to spare the battery");
+        return true;
     }
 
     void UpdateTray()
@@ -1802,7 +2166,11 @@ class Hub : Form
         // Battery history for the time-left estimate. A headset that is off only repeats its last level, so it is left out.
         if (lastStatus != DateTime.MinValue) history.Record(0, battery, usbPower);
         history.Record(1, mouseBattery, mouseCharge != 0);
-        if (hsState > 0) history.Record(2, hsBattery, hsState == 1);
+        // While the headset is off its level is only the last one known, so it is not recorded; except on the cable, where that is the
+        // level the charge started from. Unplugged while still off, the level is not known: a marker ends the charge until it is switched on.
+        if (hsState > 0) history.Record(2, hsBattery, hsState == 1 || hsCable);
+        else if (hsState == 0 && hsCable) history.Record(2, hsBattery, true);
+        else if (hsState == 0 && history.LastPlugged(2)) history.RecordUnknown(2);
         bool stale = lastStatus == DateTime.MinValue || (DateTime.Now - lastStatus).TotalMinutes > 7;
         string text;
         if (links.Count == 0) text = "K10 HE: receiver not found";
@@ -1822,11 +2190,11 @@ class Hub : Form
         bool mouseSeen = mouseBattery >= 0 && mouseBattery <= 100;
         bool mouseStale = (DateTime.Now - lastMouse).TotalMinutes > 11;
         if (mouseSeen)
-            text += NL + "Mouse: " + mouseBattery + "%" + (mouseCharge == 3 ? " (charged)" : mouseCharge != 0 ? " (charging)" : mouseStale ? " (asleep or off)" : "") + (mouseSlot > 0 ? ", Slot " + mouseSlot : "");
+            text += NL + "Mouse: " + mouseBattery + "%" + (mouseCharge == 3 ? " (charged)" : mouseCharge != 0 ? " (charging)" : mouseStale ? " (asleep or off)" : "") + (mouseSlot > 0 ? ", " + SlotName(mouseSlot) : "");
         bool ring = headsets.Count > 0 && hsState >= 0;   // with a headset there are three batteries: draw them as a ring in thirds
         bool hsOff = hsState == 0, hsKnown = hsBattery >= 0 && hsBattery <= 100;
         if (ring)
-            text += NL + "Headset: " + (!hsKnown ? (hsOff ? "off" : "?") : hsBattery + "%" + (hsOff ? " (off)" : hsState == 1 ? " (charging)" : ""));
+            text += NL + "Headset: " + (!hsKnown ? (hsOff ? "off" : "?") : (hsOff && hsCable && HsShown != hsBattery ? "about " + HsShown : hsBattery.ToString()) + "%" + (hsOff ? (hsCable ? (HsFull ? " (off, charged)" : " (off, charging)") : " (off)") : hsState == 1 ? " (charging)" : ""));
         SetTrayText(text);
         iRing = ring; iMouseSeen = mouseSeen; iMouseStale = mouseStale; iHsOff = hsOff; iStale = stale;
         DrawIcon();
@@ -1846,7 +2214,7 @@ class Hub : Form
     void DrawIcon()
     {
         bool ring = iRing, mouseSeen = iMouseSeen, mouseStale = iMouseStale, hsOff = iHsOff, stale = iStale;
-        bool kbCharging = chargeState == 1, mouseCharging = mouseCharge == 1 || mouseCharge == 2, hsCharging = hsState == 1;
+        bool kbCharging = chargeState == 1, mouseCharging = mouseCharge == 1 || mouseCharge == 2, hsCharging = HsCharging && !HsFull;
         bool anyCharging = ring ? kbCharging || mouseCharging || hsCharging : mouseSeen && (kbCharging || mouseCharging);
         // A charging cap fades between full and 30% brightness, starting at full, so it never vanishes; about 6 redraws a second.
         int capAlpha = 255;
@@ -1887,15 +2255,15 @@ class Hub : Form
                 {
                     g.SmoothingMode = SmoothingMode.AntiAlias;
                     // Headset over the top, filling left to right; keyboard lower left and mouse lower right, both filling upwards from the bottom.
-                    DrawArcGauge(g, 218f, 1, hsBattery, hsCharging, capAlpha, hsOff && hsBattery > 20);   // off: the last known level, greyed unless it is low (a reminder to charge it)
-                    DrawArcGauge(g, 98f, 1, KbLevel, kbCharging, capAlpha, false);
-                    DrawArcGauge(g, 82f, -1, mouseSeen ? mouseBattery : -1, mouseCharging, capAlpha, mouseStale && mouseCharge == 0 && mouseBattery > 20);   // asleep: greyed unless low (a reminder to charge it)
+                    DrawArcGauge(g, 218f, 1, HsShown, hsCharging, capAlpha, hsOff && hsBattery > 20, reminded[2]);   // off: the last known level, greyed unless it is low (a reminder to charge it)
+                    DrawArcGauge(g, 98f, 1, KbLevel, kbCharging, capAlpha, false, reminded[0]);
+                    DrawArcGauge(g, 82f, -1, mouseSeen ? mouseBattery : -1, mouseCharging, capAlpha, mouseStale && mouseCharge == 0 && mouseBattery > 20, reminded[1]);   // asleep: greyed unless low (a reminder to charge it)
                 }
                 else if (mouseSeen)
                 {
                     // Keyboard on the left, mouse on the right, as they sit on the desk. A white cap on the level marks charging.
-                    DrawGauge(g, new Rectangle(0, 2, 6, 28), true, KbLevel, kbCharging, capAlpha, false);
-                    DrawGauge(g, new Rectangle(26, 2, 6, 28), true, mouseBattery, mouseCharging, capAlpha, mouseStale && mouseCharge == 0 && mouseBattery > 20);   // asleep: greyed unless low (a reminder to charge it)
+                    DrawGauge(g, new Rectangle(0, 2, 6, 28), true, KbLevel, kbCharging, capAlpha, false, reminded[0]);
+                    DrawGauge(g, new Rectangle(26, 2, 6, 28), true, mouseBattery, mouseCharging, capAlpha, mouseStale && mouseCharge == 0 && mouseBattery > 20, reminded[1]);   // asleep: greyed unless low (a reminder to charge it)
                 }
                 else DrawGauge(g, new Rectangle(3, 25, 26, 4), false, KbLevel, false, 255, false);
             }
@@ -1921,7 +2289,10 @@ class Hub : Form
 
     // One third of a ring around the mode digit. start is where the fill begins, in degrees clockwise from 3 o'clock;
     // dir is +1 to fill clockwise, -1 anticlockwise. A percent outside 0-100 leaves the track empty (device off or unknown).
-    static void DrawArcGauge(Graphics g, float start, int dir, int percent, bool charging, int capAlpha, bool dim)
+    // The cap past the level in the tray icon when a device is still on the cable after its reminder (CableReminder): red and steady.
+    static readonly Color AlertCap = Color.FromArgb(240, 70, 60);
+
+    static void DrawArcGauge(Graphics g, float start, int dir, int percent, bool charging, int capAlpha, bool dim, bool alert = false)
     {
         const float Thick = 4f, Span = 104f, Cap = 16f, Inset = 2f + Thick / 2;   // 120 degrees less a gap at each end; 2 px clear of the badge edge
         var r = new RectangleF(Inset, Inset, 32 - 2 * Inset, 32 - 2 * Inset);
@@ -1931,10 +2302,11 @@ class Hub : Form
         using (var pen = new Pen(LevelColor(percent, dim), Thick)) g.DrawArc(pen, r, start, dir * sweep);
         // The cap starts a little inside the level, so no dark hairline shows where the two arcs meet.
         // Drawn as one solid colour (white faded towards what lies under the cap), so the part that overlaps the level does not show brighter.
-        if (charging) using (var cap = new Pen(Fade(Color.White, sweep > Span - Cap ? LevelColor(percent, dim) : Color.FromArgb(84, 86, 96), capAlpha), Thick)) g.DrawArc(cap, r, start + dir * (Math.Min(sweep, Span - Cap) - 2f), dir * (Cap + 2f));
+        if (alert) using (var cap = new Pen(AlertCap, Thick)) g.DrawArc(cap, r, start + dir * (Math.Min(sweep, Span - Cap) - 2f), dir * (Cap + 2f));
+        else if (charging) using (var cap = new Pen(Fade(Color.White, sweep > Span - Cap ? LevelColor(percent, dim) : Color.FromArgb(84, 86, 96), capAlpha), Thick)) g.DrawArc(cap, r, start + dir * (Math.Min(sweep, Span - Cap) - 2f), dir * (Cap + 2f));
     }
 
-    static void DrawGauge(Graphics g, Rectangle r, bool vertical, int percent, bool charging, int capAlpha, bool dim)
+    static void DrawGauge(Graphics g, Rectangle r, bool vertical, int percent, bool charging, int capAlpha, bool dim, bool alert = false)
     {
         using (var track = new SolidBrush(Color.FromArgb(70, 72, 80))) g.FillRectangle(track, r);
         if (percent < 0 || percent > 100) return;
@@ -1945,7 +2317,7 @@ class Hub : Form
                 int h = Math.Max(2, r.Height * percent / 100);
                 g.FillRectangle(bar, r.X, r.Bottom - h, r.Width, h);
                 // Charging: a white cap on top of the level (inside it when the gauge is full). Brightness reads at 16 px where a hue change does not.
-                if (charging) using (var cap = new SolidBrush(Color.FromArgb(capAlpha, Color.White))) g.FillRectangle(cap, r.X, Math.Max(r.Y, r.Bottom - h - 4), r.Width, 4);
+                if (charging || alert) using (var cap = new SolidBrush(alert ? AlertCap : Color.FromArgb(capAlpha, Color.White))) g.FillRectangle(cap, r.X, Math.Max(r.Y, r.Bottom - h - 4), r.Width, 4);
             }
             else g.FillRectangle(bar, r.X, r.Y, Math.Max(2, r.Width * percent / 100), r.Height);
         }
@@ -1981,7 +2353,7 @@ class Hub : Form
         {
             Mode md = cfg.Modes[curMode]; var parts = new List<string>();
             if (md.Kb > 0) parts.Add("Keyboard " + cfg.KbName(md.Kb));
-            if (md.Mouse > 0) parts.Add("Mouse Slot " + md.Mouse);
+            if (md.Mouse > 0) parts.Add("Mouse " + SlotName(md.Mouse));
             n.Detail = string.Join("  ·  ", parts.ToArray());
         }
         else n.Detail = "No mode uses this keyboard profile";
@@ -1995,9 +2367,9 @@ class Hub : Form
     }
 
     // toLevel: it reached the "charged at" level the user set, as opposed to the device reporting that charging has finished.
-    void NoteCharged(string device, int percent, bool toLevel)
+    void NoteCharged(string device, int percent, bool toLevel, bool estimated = false)
     {
-        var n = new Note(); n.Title = device + (toLevel ? " charged to " + percent + "%" : " charged"); n.Detail = "You can unplug the cable"; n.Percent = percent;
+        var n = new Note(); n.Title = device + (toLevel ? " charged to " + (estimated ? "about " : "") + percent + "%" : " charged"); n.Detail = "You can unplug the cable"; n.Percent = percent;
         overlay.Post(n);
     }
 
@@ -2222,12 +2594,21 @@ class Hub : Form
         a.PreviewLight = delegate(int light) { SetLight(light); };
         a.KbDetail = delegate(int kb) { return kb >= 1 && kb <= 3 ? kbDetail[kb - 1] : ""; };
         a.MouseDetail = delegate(int slot) { return SlotText(slot, true); };
+        a.MouseName = SlotName;
         // False only once the mouse has said the slot is switched off; until its slots have been read, every slot counts as usable.
         a.SlotInUse = delegate(int slot) { return !(slotLink != null && slotQueue.Count == 0 && slot >= 1 && slot <= 5 && slots[slot] != null && !slots[slot].Enabled); };
         a.NameFromKeyboard = delegate(int i) { return fwNames[i] != null; };
         a.GetAutoStart = delegate { return AutoStart; };
         a.SetAutoStart = delegate(bool on) { AutoStart = on; };
         a.SettingsSaved = delegate { Reload(); ruleMode = -2; if (fwVersion >= 2) SendLock(); Tick(); };
+        a.History = delegate(int dev, int days)
+        {
+            BatteryReport r = history.Report(dev, days), all = days > 0 ? history.Report(dev, 0) : r;
+            bool plugged = dev == 0 ? usbPower : dev == 1 ? mouseCharge != 0 : HsCharging;
+            r.PerDay = history.DrainPerDay(dev, plugged); r.Rough = dev == 2; if (dev == 2) r.PerHourOn = history.DrainPerHourOn(2);
+            if (all.Lines.Count + all.Charges.Count > 0) { r.Cycles = all.ChargedCycles(); r.CyclesSince = all.Start; }
+            return r;
+        };
         return a;
     }
 
@@ -2247,6 +2628,12 @@ class Hub : Form
     string TimeLeft(int dev, int percent, bool plugged)
     {
         if (plugged) return "On the cable";
+        if (dev == 2)   // the headset is off much of the time, so its time left is in hours of use
+        {
+            double perHour = history.DrainPerHourOn(2);
+            if (perHour <= 0) return "Not enough history yet";
+            return "About " + Math.Max(1, Math.Round(percent / perHour)) + " h of use  ·  " + perHour.ToString(perHour < 10 ? "0.#" : "0", System.Globalization.CultureInfo.InvariantCulture) + "% an hour";
+        }
         double perDay = history.DrainPerDay(dev, plugged);
         if (perDay <= 0) return "Not enough history yet";
         double days = percent / perDay;
@@ -2296,8 +2683,10 @@ class Hub : Form
             // A card holds five lines. With both of the above showing there is room for one more: the time left once there is one to give,
             // and until then when the keyboard last reported.
             bool room = kb.Lines.Count < 4, noEstimate = left.Length == 0 || left.StartsWith("Not enough");
-            if (hasLevel && (room || !noEstimate)) kb.Add("Time left", left);
-            if (room || noEstimate) kb.Add("Last report", Ago(lastStatus));
+            string until = hasLevel && chargeState == 1 && !onCable ? UntilCharged(0, KbLevel, true) : "";   // while charging, the time to go takes the line
+            if (StillOnCable(kb, 0)) { }
+            else if (hasLevel && (room || !noEstimate)) kb.Add(until.Length > 0 ? "Until charged" : "Time left", until.Length > 0 ? until : left);
+            if (kb.Lines.Count < 5 && (room || noEstimate)) kb.Add("Last report", Ago(lastStatus));
         }
 
         var ms = new DeviceInfo(); ms.Title = "Mouse"; ms.Sub = "Logitech PRO X3 Superstrike";
@@ -2310,17 +2699,19 @@ class Hub : Form
         {
             bool asleep = (DateTime.Now - lastMouse).TotalMinutes > 11;
             ms.Percent = mouseBattery; ms.Charging = mouseCharge == 1 || mouseCharge == 2;
-            ms.Short = mouseSlot > 0 ? "Slot " + mouseSlot : "";
+            ms.Short = mouseSlot > 0 ? SlotName(mouseSlot) : "";
             if (mouseCharge == 3) { ms.State = "Charged"; ms.StateKind = 1; }
             else if (ms.Charging) { ms.State = "Charging"; ms.StateKind = 2; }
             else if (asleep) { ms.State = "Asleep or off"; ms.Grey = mouseBattery > 20; }
             else { ms.State = "Connected"; ms.StateKind = 1; }
             ms.Add("Battery", mouseBattery + "%  ·  " + (mouseCharge == 3 ? "full, on the cable" : ms.Charging ? "charging" : "on battery"));
             MouseSlot cur = mouseSlot >= 1 && mouseSlot <= 5 ? slots[mouseSlot] : null;
-            ms.Add("Onboard slot", (mouseSlot > 0 ? "Slot " + mouseSlot : "Unknown") + (mouseRateHz > 0 ? "  ·  " + mouseRateHz + " Hz" : "") + (cur != null && cur.Known && cur.Dpi > 0 ? "  ·  " + cur.Dpi + " DPI" : ""));
+            ms.Add("Onboard slot", (mouseSlot > 0 ? SlotName(mouseSlot) : "Unknown") + (mouseRateHz > 0 ? "  ·  " + mouseRateHz + " Hz" : "") + (cur != null && cur.Known && cur.Dpi > 0 ? "  ·  " + cur.Dpi + " DPI" : ""));
             string clicks = ClickText(mouseSlot);
             if (clicks.Length > 0) ms.Add("Clicks", clicks);
-            ms.Add("Time left", TimeLeft(1, mouseBattery, mouseCharge != 0));
+            string msUntil = ms.Charging ? UntilCharged(1, mouseBattery, true) : "";
+            if (StillOnCable(ms, 1)) { }
+            else if (msUntil.Length > 0) ms.Add("Until charged", msUntil); else ms.Add("Time left", TimeLeft(1, mouseBattery, mouseCharge != 0));
             ms.Add("Last report", Ago(lastMouse));
         }
         if (ghubOn && cfg.NoteGhub && ms.Present) { ms.State = "G HUB is running"; ms.StateKind = 3; ms.Add("G HUB", "Running. Close it, or the mouse will not switch slots."); }
@@ -2331,13 +2722,18 @@ class Hub : Form
         else
         {
             bool hasLevel = hsBattery >= 0 && hsBattery <= 100, off = hsState == 0;
-            hs.Percent = hasLevel ? hsBattery : -1; hs.Charging = hsState == 1;
-            if (off) { hs.State = "Off"; hs.Grey = hsBattery > 20; }
+            int rates, est = HsEstimate(out rates);
+            hs.Percent = hasLevel ? (est >= 0 ? est : hsBattery) : -1; hs.Charging = HsCharging && est < 100;
+            if (off && hsCable) { hs.State = est >= 100 ? "Charged, off" : "Charging, off"; hs.StateKind = est >= 100 ? 1 : 2; hs.Grey = true; }   // the level is from before the charge
+            else if (off) { hs.State = "Off"; hs.Grey = hsBattery > 20; }
             else if (hsState == 1) { hs.State = "Charging"; hs.StateKind = 2; }
             else if (hsState == 3) { hs.State = "Connected"; hs.StateKind = 1; }
             else hs.State = "State " + hsState;
-            hs.Add("Battery", !hasLevel ? "Unknown" : hsBattery + "%  ·  " + (off ? "when last on" : hsState == 1 ? "charging" : "on battery"));
-            if (hasLevel) hs.Add("Time left", TimeLeft(2, hsBattery, hsState == 1));
+            hs.Add("Battery", !hasLevel ? "Unknown" : off && hsCable ? (est >= 0 ? (est >= 100 ? "Probably full" : "About " + est + "%") + ", estimated  ·  " + hsBattery + "% last read"
+                : hsBattery + "% last read  ·  " + (rates >= HsRatesNeeded ? "not readable while off" : "estimate after " + (HsRatesNeeded - rates) + " more charge" + (HsRatesNeeded - rates == 1 ? "" : "s"))) : hsBattery + "%  ·  " + (off ? "when last on" : hsState == 1 ? "charging" : "on battery"));
+            string hsUntil = !hasLevel ? "" : hsState == 1 ? UntilCharged(2, hsBattery, true) : off && hsCable && est >= 0 ? UntilCharged(2, est, false) : "";
+            if (StillOnCable(hs, 2)) { }
+            else if (hsUntil.Length > 0) hs.Add("Until charged", hsUntil); else if (hasLevel) hs.Add("Time left", TimeLeft(2, hsBattery, HsCharging));
             // The dongle answers for a headset that is switched off, so the time of its last reply says nothing about the headset itself.
             if (!off) hs.Add("Last report", Ago(lastHs));
             else

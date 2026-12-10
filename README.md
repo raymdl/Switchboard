@@ -44,7 +44,9 @@ The mouse and the headset are optional. The app also runs without the keyboard: 
 **Batteries**
 
 - **Low-battery and charged notifications.** "Charged" can be a level below full, such as 90%, for unplugging early.
+- **A reminder to unplug:** one note when a device is still on the cable an hour (or the time you choose) after it was charged. Until it is unplugged, its state reads "Still on the cable" and its gauge on the tray icon has a red cap.
 - **Time left** for each device, worked out from its recent battery history.
+- **Battery history:** click a device's card on the Devices page for its history over 7, 30 or 90 days or all of it, with an estimated count of charge cycles.
 - The keyboard works its battery level out from the battery's voltage, which reads high while it charges. Switchboard shows an estimate while the keyboard is on the cable, and says so.
 
 **Keyboard extras**
@@ -54,7 +56,7 @@ The mouse and the headset are optional. The app also runs without the keyboard: 
 
 **Mouse notes**
 
-On the PRO X3 Superstrike each slot carries its own click (HITS) settings, DPI and polling rate; Switchboard reads those from the mouse and shows them for every slot that is switched on. Set the slots up in G HUB under *Settings → Onboard Mode*, then keep G HUB closed, or at least out of software mode, or it will override the slot. Switchboard says so on the mouse's line while G HUB is running (this reminder can be switched off).
+On the PRO X3 Superstrike each slot carries its own click (HITS) settings, DPI and polling rate; Switchboard reads those from the mouse and shows them for every slot that is switched on, under the name the slot was given in G HUB. Set the slots up in G HUB under *Settings → Onboard Mode*, then keep G HUB closed, or at least out of software mode, or it will override the slot. Switchboard says so on the mouse's line while G HUB is running (this reminder can be switched off).
 
 ## Quick start
 
@@ -73,7 +75,7 @@ On the PRO X3 Superstrike each slot carries its own click (HITS) settings, DPI a
 
 A mode sets a keyboard profile and, if you want, a mouse slot, the keyboard's backlight and the audio output device. Leave one out of a mode to leave it alone. Switching the keyboard's profile with its Fn keys selects the first mode that uses that profile. The settings are kept in `config.ini`, which can also be edited by hand; modes are in its `[modes]` section, one per line: `Gaming = keyboard 2, mouse 2, light 60, output Speakers (Realtek(R) Audio)`.
 
-Switchboard keeps a small `battery-history.csv` next to the exe, which is what the time-left estimate is worked out from, and a `keyboard-profiles.txt` with what each keyboard profile was set to when it was last active.
+Switchboard keeps a `battery-history.csv` next to the exe, which is what the time-left estimate and the history view are worked out from, a `keyboard-lift.csv` with one line per keyboard charge, and a `keyboard-profiles.txt` with what each keyboard profile was set to when it was last active.
 
 Run `Switchboard.exe --log` to write `Switchboard.log` next to the exe for troubleshooting.
 
