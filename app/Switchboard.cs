@@ -5,6 +5,7 @@
 // - Warns when the battery is low.
 // - The mouse is a Logitech one with the HID++ unified battery and onboard profiles features.
 // - Also shows the battery of a SteelSeries Arctis Nova 7 Gen 2 headset (read-only).
+// - And of AirPods, from their Bluetooth advertisements (read-only): each bud, the case, and which buds are in an ear.
 // Build: build.cmd (uses the C# compiler that ships with Windows; no dependencies).
 
 using System;
@@ -469,10 +470,12 @@ class Config
     public bool WidgetOnTop = true;                      // it stays above other windows
     public bool WidgetLock, WidgetSnap = true;           // lock: it cannot be dragged; snap: a drag catches on screen and window edges
     public string WidgetLayout = "card";                 // "card" (a row per device) or "rings" (a ring tile per device)
+    public bool AirPodsOutput;                           // make the AirPods Windows' output device when they connect
+    public bool AirPodsPause;                            // pause what is playing when a bud is taken out, and resume when it is back
     public int WidgetDevices = 7;                        // bit 0 keyboard, 1 mouse, 2 headset
     public int WidgetDetails = 7;                        // bit 0 profile or slot, 1 state, 2 time left
     public int WidgetOpacity = 100;                      // percent, 30-100
-    public int WidgetAudio = 141;                        // bit 0 the headset's ChatMix dial, then Sonar's channels: 1 master, 2 game, 3 chat, 4 mic, 5 media, 6 aux; bit 7 the output device, 8 Windows' volume
+    public int WidgetAudio = 141;                        // bit 0 the headset's ChatMix dial, then Sonar's channels: 1 master, 2 game, 3 chat, 4 mic, 5 media, 6 aux; bit 7 the output device, 8 Windows' volume; 9 which of the AirPods' buds are in an ear
     // The order of the widget's rows: devices (0 keyboard, 1 mouse, 2 headset) and audio (bits of WidgetAudio, the output device's apart,
     // which is always in the heading). Whatever is switched on and not listed follows in the usual order.
     public List<int> WidgetDeviceOrder = new List<int>(), WidgetAudioOrder = new List<int>();
@@ -483,7 +486,7 @@ class Config
     public List<int> AudioOrderFor(string device)
     {
         KeyValuePair<int, List<int>> own;
-        return device != null && AudioBy.TryGetValue(device, out own) ? Ordered(own.Value, own.Key, new int[] { 0, 8, 1, 2, 3, 4, 5, 6 }) : AudioOrder();
+        return device != null && AudioBy.TryGetValue(device, out own) ? Ordered(own.Value, own.Key, new int[] { 0, 8, 1, 2, 3, 4, 5, 6, 9 }) : AudioOrder();
     }
     // "chatmix, game, chat" as the bits that are on and their order (the output device's bit is not part of the order).
     public static int ParseAudio(string val, List<int> order)
@@ -500,7 +503,7 @@ class Config
         return list;
     }
     public List<int> DeviceOrder() { return Ordered(WidgetDeviceOrder, WidgetDevices, new int[] { 0, 1, 2 }); }
-    public List<int> AudioOrder() { return Ordered(WidgetAudioOrder, WidgetAudio, new int[] { 0, 8, 1, 2, 3, 4, 5, 6 }); }
+    public List<int> AudioOrder() { return Ordered(WidgetAudioOrder, WidgetAudio, new int[] { 0, 8, 1, 2, 3, 4, 5, 6, 9 }); }
     // Whether any of Sonar's levels is shown for any output device: if so, it is worth saying when GG is not running.
     public bool UsesSonar() { int all = WidgetAudio; foreach (KeyValuePair<int, List<int>> own in AudioBy.Values) all |= own.Key; return (all & 0x7E) != 0; }
     public Config Copy() { return (Config)MemberwiseClone(); }   // shallow: for trying settings out, with its lists replaced, not changed
@@ -549,7 +552,7 @@ class Config
     public List<KeyValuePair<string, string>> LostGames = new List<KeyValuePair<string, string>>();
 
     public static readonly string[] WidgetDeviceNames = { "keyboard", "mouse", "headset" }, WidgetDetailNames = { "profile", "state", "time left" };
-    public static readonly string[] WidgetAudioNames = { "chatmix", "master", "game", "chat", "mic", "media", "aux", "output", "volume" };
+    public static readonly string[] WidgetAudioNames = { "chatmix", "master", "game", "chat", "mic", "media", "aux", "output", "volume", "airpods in ear" };
     public static int AudioBit(int level) { return level < 6 ? level + 1 : 8; }   // the bit of WidgetAudio for a level: Sonar's six, then Windows' volume
     // A bit mask as the names it stands for, as written in the settings file.
     // Whether two output device names are the same device's: a name in a mode's line has lost any comma or equals sign.
@@ -619,6 +622,12 @@ cable_reminder_hours = 1
 
 # The white cap on a charging battery's gauge fades in and out; one full cycle takes this many seconds. 0 keeps it steady.
 charge_pulse_seconds = 3
+
+# AirPods connected to this PC: pause what is playing when a bud is taken out of the ear, and resume when it is put back (on or off).
+# Only while Windows is playing through the AirPods.
+airpods_auto_pause = off
+# And make them Windows' output device when they connect to this PC (on or off). A mode that sets an output device still does so afterwards.
+airpods_auto_output = off
 
 # Keyboard profiles (1, 2, 3) on which the Windows key is disabled, separated by commas. Leave empty for none.
 # Also on the Settings page. Needs custom firmware v5 or later.
@@ -812,6 +821,8 @@ Gamepad = keyboard 3
                 case "widget": c.Widget = val.ToLowerInvariant() == "on"; break;
                 case "widget_layout": c.WidgetLayout = val.ToLowerInvariant() == "rings" ? "rings" : "card"; break;
                 case "widget_mode": c.WidgetMode = val.ToLowerInvariant() != "off"; break;
+                case "airpods_auto_output": c.AirPodsOutput = val.ToLowerInvariant() == "on"; break;
+                case "airpods_auto_pause": c.AirPodsPause = val.ToLowerInvariant() == "on"; break;
                 case "widget_hide_in_games": c.WidgetHideInGames = val.ToLowerInvariant() == "on"; break;
                 case "note_gg": c.NoteGg = val.ToLowerInvariant() != "off"; break;
                 case "note_ghub": c.NoteGhub = val.ToLowerInvariant() != "off"; break;
@@ -1052,7 +1063,7 @@ class BatteryHistory
 {
     struct Sample { public DateTime T; public int Pct; public bool Plugged; }
     const string Stamp = "yyyy-MM-ddTHH:mm:ss";
-    List<Sample>[] dev = { new List<Sample>(), new List<Sample>(), new List<Sample>() };
+    List<Sample>[] dev = { new List<Sample>(), new List<Sample>(), new List<Sample>(), new List<Sample>() };   // keyboard, mouse, headset, AirPods
     string path;
 
     public BatteryHistory(string path)
@@ -1066,7 +1077,7 @@ class BatteryHistory
             {
                 string[] f = line.Split(',');
                 int d, pct; DateTime t;
-                if (f.Length != 4 || !int.TryParse(f[0], out d) || d < 0 || d > 2 || !int.TryParse(f[2], out pct)) continue;
+                if (f.Length != 4 || !int.TryParse(f[0], out d) || d < 0 || d > 3 || !int.TryParse(f[2], out pct)) continue;
                 if (!DateTime.TryParseExact(f[1], Stamp, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out t)) continue;
                 var s = new Sample(); s.T = t; s.Pct = pct; s.Plugged = f[3] == "1";
                 dev[d].Add(s);
@@ -1334,6 +1345,230 @@ class BatteryReport
     }
 }
 
+// AirPods, read-only. They broadcast their state in Bluetooth Low Energy advertisements (Apple's "proximity pairing" message),
+// which any program may listen for: each bud's level in steps of 10%, the case's when it has just been opened, charging, and
+// whether each bud is in an ear. Nothing is sent to them. The layout is the one worked out by the AirPodsDesktop project.
+class AirPodsReading
+{
+    public int Model;                                   // 0x2014 = AirPods Pro 2, and so on
+    public int Left = -1, Right = -1, Case = -1;         // percent, -1 = not reported
+    public bool LeftCharging, RightCharging, CaseCharging, LeftInEar, RightInEar, BothInCase;
+    public int Rssi;
+    public DateTime Seen, CaseSeen, LeftSeen, RightSeen;   // when this message came, and when each level in it was last reported
+
+    // d is Apple's manufacturer data (company 0x004C), type and length first.
+    public static AirPodsReading Parse(byte[] d, int rssi)
+    {
+        if (d == null || d.Length != 27 || d[0] != 0x07 || d[1] != 0x19) return null;
+        var r = new AirPodsReading(); r.Rssi = rssi; r.Seen = DateTime.Now;
+        r.Model = d[3] | d[4] << 8;
+        // The message has no left and right, only "this bud" and "the other one", and a bit that says which bud is sending.
+        bool fromLeft = (d[5] & 0x20) != 0, curEar = (d[5] & 0x02) != 0, otherEar = (d[5] & 0x08) != 0;
+        int cur = d[6] & 0x0F, other = d[6] >> 4, box = d[7] & 0x0F;
+        bool curCh = (d[7] & 0x10) != 0, otherCh = (d[7] & 0x20) != 0;
+        r.Left = Pct(fromLeft ? cur : other); r.Right = Pct(fromLeft ? other : cur); r.Case = Pct(box);
+        r.LeftCharging = fromLeft ? curCh : otherCh; r.RightCharging = fromLeft ? otherCh : curCh; r.CaseCharging = (d[7] & 0x40) != 0;
+        // A charging bud can have the in-ear bit set in one of its messages; it is not in an ear.
+        r.LeftInEar = !r.LeftCharging && (fromLeft ? curEar : otherEar); r.RightInEar = !r.RightCharging && (fromLeft ? otherEar : curEar);
+        r.BothInCase = (d[5] & 0x04) != 0;
+        if (r.Case >= 0) r.CaseSeen = r.Seen;
+        if (r.Left >= 0) r.LeftSeen = r.Seen;
+        if (r.Right >= 0) r.RightSeen = r.Seen;
+        return r;
+    }
+    static int Pct(int tenths) { return tenths >= 0 && tenths <= 10 ? tenths * 10 : -1; }
+
+    // Whether a level is one remembered from an earlier message (a bud shut in its case sends nothing), not part of the latest.
+    public bool LeftOld { get { return Left >= 0 && (Seen - LeftSeen).TotalSeconds > 60; } }
+    public bool RightOld { get { return Right >= 0 && (Seen - RightSeen).TotalSeconds > 60; } }
+
+    // The levels and when each was reported, as one line, to be remembered across a restart.
+    static readonly System.Globalization.CultureInfo Inv = System.Globalization.CultureInfo.InvariantCulture;
+    public string Line() { return string.Join(",", new string[] { Model.ToString(Inv), Left.ToString(Inv), LeftSeen.Ticks.ToString(Inv), Right.ToString(Inv), RightSeen.Ticks.ToString(Inv), Case.ToString(Inv), CaseSeen.Ticks.ToString(Inv) }); }
+    public static AirPodsReading FromLine(string line)
+    {
+        try
+        {
+            string[] f = line.Trim().Split(','); if (f.Length != 7) return null;
+            var r = new AirPodsReading();
+            r.Model = int.Parse(f[0], Inv); r.Left = int.Parse(f[1], Inv); r.LeftSeen = new DateTime(long.Parse(f[2], Inv));
+            r.Right = int.Parse(f[3], Inv); r.RightSeen = new DateTime(long.Parse(f[4], Inv)); r.Case = int.Parse(f[5], Inv); r.CaseSeen = new DateTime(long.Parse(f[6], Inv));
+            r.Seen = r.LeftSeen > r.RightSeen ? r.LeftSeen : r.RightSeen;
+            return r;
+        }
+        catch { return null; }
+    }
+
+    public static string ModelName(int model)
+    {
+        switch (model)
+        {
+            case 0x2002: return "AirPods"; case 0x200F: return "AirPods 2"; case 0x2013: return "AirPods 3";
+            case 0x2019: return "AirPods 4"; case 0x201B: return "AirPods 4 (ANC)";
+            case 0x200E: return "AirPods Pro"; case 0x2014: case 0x2024: return "AirPods Pro 2"; case 0x2027: return "AirPods Pro 3";
+            case 0x200A: case 0x201F: case 0x202D: return "AirPods Max";
+            default: return "AirPods";
+        }
+    }
+}
+
+// Whether a pair of AirPods is connected to this PC just now, from Windows' list of paired Bluetooth devices (by name:
+// the advertisements above carry none, so the two cannot be matched up any closer than that).
+static class BtPaired
+{
+    [StructLayout(LayoutKind.Sequential)] struct SYSTEMTIME { public ushort a, b, c, d, e, f, g, h; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct INFO
+    {
+        public int dwSize; public long Address; public uint ulClassofDevice;
+        [MarshalAs(UnmanagedType.Bool)] public bool fConnected; [MarshalAs(UnmanagedType.Bool)] public bool fRemembered; [MarshalAs(UnmanagedType.Bool)] public bool fAuthenticated;
+        public SYSTEMTIME stLastSeen, stLastUsed;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 248)] public string szName;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct PARAMS
+    {
+        public int dwSize;
+        [MarshalAs(UnmanagedType.Bool)] public bool fReturnAuthenticated; [MarshalAs(UnmanagedType.Bool)] public bool fReturnRemembered; [MarshalAs(UnmanagedType.Bool)] public bool fReturnUnknown;
+        [MarshalAs(UnmanagedType.Bool)] public bool fReturnConnected; [MarshalAs(UnmanagedType.Bool)] public bool fIssueInquiry;
+        public byte cTimeoutMultiplier; public IntPtr hRadio;
+    }
+    [DllImport("bluetoothapis.dll", SetLastError = true)] static extern IntPtr BluetoothFindFirstDevice(ref PARAMS p, ref INFO i);
+    [DllImport("bluetoothapis.dll", SetLastError = true)] static extern bool BluetoothFindNextDevice(IntPtr h, ref INFO i);
+    [DllImport("bluetoothapis.dll")] static extern bool BluetoothFindDeviceClose(IntPtr h);
+
+    public static bool AirPodsConnected() { return Find(true); }
+    public static bool AirPodsPaired() { return Find(false); }   // whether this PC knows a pair at all
+
+    static bool Find(bool connected)
+    {
+        try
+        {
+            var p = new PARAMS(); p.dwSize = Marshal.SizeOf(typeof(PARAMS)); p.fReturnAuthenticated = p.fReturnRemembered = p.fReturnConnected = true;
+            var i = new INFO(); i.dwSize = Marshal.SizeOf(typeof(INFO));
+            IntPtr h = BluetoothFindFirstDevice(ref p, ref i);
+            if (h == IntPtr.Zero) return false;   // no paired devices, or no Bluetooth radio
+            bool found = false;
+            do { if ((i.fConnected || !connected) && i.szName != null && i.szName.IndexOf("AirPods", StringComparison.OrdinalIgnoreCase) >= 0) found = true; } while (!found && BluetoothFindNextDevice(h, ref i));
+            BluetoothFindDeviceClose(h);
+            return found;
+        }
+        catch { return false; }
+    }
+}
+
+// Pausing and resuming what is playing, through Windows' media sessions (the ones the volume flyout shows). Not a media key:
+// that toggles, and would start something playing when nothing was.
+static class MediaControl
+{
+    static readonly List<string> paused = new List<string>();   // the programs this paused, by their id, to resume only those
+
+    public static void PauseAll() { ThreadPool.QueueUserWorkItem(delegate { try { Run(true); } catch (Exception e) { Hub.Log("media: " + e.GetType().Name + " " + e.Message); } }); }
+    public static void ResumePaused() { ThreadPool.QueueUserWorkItem(delegate { try { Run(false); } catch (Exception e) { Hub.Log("media: " + e.GetType().Name + " " + e.Message); } }); }
+
+    // Waits up to three seconds for one of the Windows Runtime's asynchronous calls, on the worker thread this runs on.
+    static T Wait<T>(Windows.Foundation.IAsyncOperation<T> op)
+    {
+        for (int i = 0; i < 300 && op.Status == Windows.Foundation.AsyncStatus.Started; i++) Thread.Sleep(10);
+        return op.Status == Windows.Foundation.AsyncStatus.Completed ? op.GetResults() : default(T);
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    static void Run(bool pause)
+    {
+        var mgr = Wait(Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager.RequestAsync());
+        if (mgr == null) return;
+        lock (paused)
+        {
+            foreach (Windows.Media.Control.GlobalSystemMediaTransportControlsSession ses in mgr.GetSessions())
+            {
+                var status = ses.GetPlaybackInfo().PlaybackStatus; string id = ses.SourceAppUserModelId ?? "";
+                if (pause && status == Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
+                {
+                    if (Wait(ses.TryPauseAsync()) && !paused.Contains(id)) paused.Add(id);
+                    Hub.Log("media: paused " + id);
+                }
+                else if (!pause && paused.Contains(id) && status == Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused)
+                {
+                    Wait(ses.TryPlayAsync());
+                    Hub.Log("media: resumed " + id);
+                }
+            }
+            if (!pause) paused.Clear();
+        }
+    }
+}
+
+class AirPodsWatch
+{
+    // dBm. A pair is taken up only on a strong signal: weaker than that is taken to be someone else's, in another room. Once one is
+    // being followed, weaker messages count too: a bud in an ear is shielded by the head, and reads 20 dB or so lower than one on the desk.
+    const int MinSignal = -70, MinFollowing = -88;
+    readonly object gate = new object();
+    AirPodsReading last;
+    object watcher;              // kept alive; typed as object so that this class loads where the Windows Runtime is missing
+    public bool Running;
+    public Action Changed;       // called on a thread of the system's when the reading changes
+
+    public AirPodsReading Last { get { lock (gate) return last; } }
+
+    string keepPath;   // airpods-last.txt: the last levels, so that the case's (sent only now and then) is still known after a restart
+
+    public void Start(string keepPath)
+    {
+        this.keepPath = keepPath;
+        try { if (File.Exists(keepPath)) last = AirPodsReading.FromLine(File.ReadAllText(keepPath)); } catch { }
+        try { StartWatcher(); Running = true; }
+        catch (Exception e) { Hub.Log("AirPods: cannot listen for Bluetooth advertisements: " + e.GetType().Name + " " + e.Message); }
+    }
+
+    // In a method of its own: the Windows Runtime types are only looked for when this is first called.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    void StartWatcher()
+    {
+        var w = new Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher();
+        w.ScanningMode = Windows.Devices.Bluetooth.Advertisement.BluetoothLEScanningMode.Passive;
+        w.Received += OnReceived;
+        w.Start();
+        watcher = w;
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    void OnReceived(Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher w, Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementReceivedEventArgs e)
+    {
+        try
+        {
+            AirPodsReading was = Last;
+            bool following = was != null && (DateTime.Now - was.Seen).TotalSeconds < 120;
+            if (e.RawSignalStrengthInDBm < (following ? MinFollowing : MinSignal)) return;
+            foreach (Windows.Devices.Bluetooth.Advertisement.BluetoothLEManufacturerData m in e.Advertisement.ManufacturerData)
+            {
+                if (m.CompanyId != 0x004C || m.Data.Length != 27) continue;
+                byte[] d = new byte[27];
+                Windows.Storage.Streams.DataReader.FromBuffer(m.Data).ReadBytes(d);
+                AirPodsReading r = AirPodsReading.Parse(d, e.RawSignalStrengthInDBm);
+                if (r == null || (following && r.Model != was.Model)) continue;
+                bool changed;
+                lock (gate)
+                {
+                    AirPodsReading p = last;
+                    // The case's level is only sent now and then (lid open, a bud inside): keep the last one known.
+                    if (r.Case < 0 && p != null) { r.Case = p.Case; r.CaseSeen = p.CaseSeen; r.CaseCharging = false; }
+                    // And a bud shut in the case says nothing: its last level stands, marked as old where it is shown.
+                    if (r.Left < 0 && p != null && p.Model == r.Model) { r.Left = p.Left; r.LeftSeen = p.LeftSeen; }
+                    if (r.Right < 0 && p != null && p.Model == r.Model) { r.Right = p.Right; r.RightSeen = p.RightSeen; }
+                    if (p == null || p.Left != r.Left || p.Right != r.Right || p.Case != r.Case) try { File.WriteAllText(keepPath, r.Line()); } catch { }
+                    changed = p == null || p.Left != r.Left || p.Right != r.Right || p.Case != r.Case || p.LeftCharging != r.LeftCharging || p.RightCharging != r.RightCharging
+                           || p.LeftInEar != r.LeftInEar || p.RightInEar != r.RightInEar || p.BothInCase != r.BothInCase || p.Model != r.Model;
+                    last = r;
+                }
+                if (changed && Changed != null) Changed();
+            }
+        }
+        catch { }   // a malformed advertisement is not worth a word
+    }
+}
+
 class Hub : Form
 {
     // Run with --log to write a diagnostic log next to the exe.
@@ -1502,6 +1737,8 @@ class Hub : Form
         {
             try { BeginInvoke((MethodInvoker)delegate { if (device) { AudioOut.HookVolume(); if (outputWant.Length > 0) SetOutputByName(outputWant); } audioTicks = 99; AudioTick(); }); } catch { }
         });
+        airpods.Changed = delegate { try { BeginInvoke((MethodInvoker)delegate { ApEars(); UpdateTray(); }); } catch { } };
+        airpods.Start(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "airpods-last.txt"));
         ScanLinks();
         Tick();
         tick.Start();
@@ -1875,6 +2112,27 @@ class Hub : Form
     void Tick()
     {
         CheckProbes();
+        // Only worth asking Windows once a pair has been heard near by.
+        bool apNear = airpods.Last != null && (DateTime.Now - airpods.Last.Seen).TotalMinutes < 10;
+        bool apWas = apConnected;
+        apConnected = apNear && BtPaired.AirPodsConnected();
+        // Just connected: make them the output device, if that is wanted. Their sound device can take a moment to appear, so a few ticks are given to it.
+        if (apConnected && !apWas && cfg.AirPodsOutput) apOutTries = 6;
+        if (!apConnected) apOutTries = 0;
+        if (apOutTries > 0)
+        {
+            apOutTries--;
+            KeyValuePair<string, string> pods = AudioOut.Devices().Find(delegate(KeyValuePair<string, string> d) { return d.Value.IndexOf("AirPods", StringComparison.OrdinalIgnoreCase) >= 0; });
+            if (pods.Key != null)
+            {
+                apOutTries = 0;
+                if (outName.IndexOf("AirPods", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    outputWant = "";   // as when one is chosen by hand: what the mode asked for is over
+                    Log("AirPods connected: output " + pods.Value + (AudioOut.SetDefault(pods.Key) ? "" : ": could not be made the default"));
+                }
+            }
+        }
         HashSet<string> running = Native.RunningExeNames();
         // Logitech G HUB, while it runs, takes the mouse over and the onboard slots no longer switch: say so until it is closed.
         bool ghub = running.Contains("lghub_agent.exe") || running.Contains("lghub.exe");
@@ -2191,12 +2449,18 @@ class Hub : Form
         bool mouseStale = (DateTime.Now - lastMouse).TotalMinutes > 11;
         if (mouseSeen)
             text += NL + "Mouse: " + mouseBattery + "%" + (mouseCharge == 3 ? " (charged)" : mouseCharge != 0 ? " (charging)" : mouseStale ? " (asleep or off)" : "") + (mouseSlot > 0 ? ", " + SlotName(mouseSlot) : "");
-        bool ring = headsets.Count > 0 && hsState >= 0;   // with a headset there are three batteries: draw them as a ring in thirds
+        AirPodsReading ap = ApFresh();
+        if (ap != null && ApLevel(ap) >= 0) history.Record(3, ApLevel(ap), ap.LeftCharging || ap.RightCharging);
+        // AirPods take the headset's place while they are connected to this PC: on the icon here, and in BuildStatus on the
+        // Devices page, the tray panel and the widget. The headset is back the moment they disconnect.
+        bool apTop = ap != null && apConnected && ApLevel(ap) >= 0;
+        bool ring = (headsets.Count > 0 && hsState >= 0) || apTop;   // with a headset there are three batteries: draw them as a ring in thirds
         bool hsOff = hsState == 0, hsKnown = hsBattery >= 0 && hsBattery <= 100;
         if (ring)
             text += NL + "Headset: " + (!hsKnown ? (hsOff ? "off" : "?") : (hsOff && hsCable && HsShown != hsBattery ? "about " + HsShown : hsBattery.ToString()) + "%" + (hsOff ? (hsCable ? (HsFull ? " (off, charged)" : " (off, charging)") : " (off)") : hsState == 1 ? " (charging)" : ""));
         SetTrayText(text);
-        iRing = ring; iMouseSeen = mouseSeen; iMouseStale = mouseStale; iHsOff = hsOff; iStale = stale;
+        if (ap != null && apConnected) text += NL + "AirPods: " + (ap.Left >= 0 ? "L " + ap.Left + "%" : "") + (ap.Left >= 0 && ap.Right >= 0 ? ", " : "") + (ap.Right >= 0 ? "R " + ap.Right + "%" : "");
+        iRing = ring; iMouseSeen = mouseSeen; iMouseStale = mouseStale; iHsOff = hsOff; iStale = stale; iApTop = apTop;
         DrawIcon();
         if ((window != null && !window.IsDisposed) || (flyout != null && !flyout.IsDisposed) || cfg.Widget || (widget != null && widget.Visible))   // the open window, tray panel and widget follow the tray icon
         {
@@ -2208,13 +2472,42 @@ class Hub : Form
     }
 
     // What the icon last showed, so the pulse timer can redraw it without rebuilding the tooltip.
-    bool iRing, iMouseSeen, iMouseStale, iHsOff, iStale;
+    bool iRing, iMouseSeen, iMouseStale, iHsOff, iStale, iApTop;
+
+    // AirPods: listened for from the start; whether they are connected to this PC is asked of Windows on each tick.
+    AirPodsWatch airpods = new AirPodsWatch();
+    bool apConnected; int apOutTries;
+    // The last reading, if it is recent enough to stand for now: they broadcast every second or so while out of the case.
+    AirPodsReading ApFresh() { AirPodsReading r = airpods.Last; return r != null && (DateTime.Now - r.Seen).TotalSeconds < 120 ? r : null; }
+    // A bud taken out of the ear pauses what is playing, and one put back resumes what that paused: only while the setting is on,
+    // the AirPods are connected here and Windows is playing through them.
+    int apEars = -1;
+    void ApEars()
+    {
+        AirPodsReading r = ApFresh();
+        int ears = r == null ? -1 : (r.LeftInEar ? 1 : 0) + (r.RightInEar ? 1 : 0), before = apEars;
+        apEars = ears;
+        if (before < 0 || ears < 0 || ears == before || !cfg.AirPodsPause || !apConnected) return;
+        if (outName.IndexOf("AirPods", StringComparison.OrdinalIgnoreCase) < 0) return;
+        Log("AirPods in ear " + before + " -> " + ears);
+        if (ears < before) MediaControl.PauseAll(); else MediaControl.ResumePaused();
+    }
+
+    // One figure for the pair: the lower bud, which is the one that runs out first.
+    // A bud whose level is only remembered (shut in the case) is left out while the other one is reporting.
+    static int ApLevel(AirPodsReading r)
+    {
+        int l = r.LeftOld && !r.RightOld && r.Right >= 0 ? -1 : r.Left, rt = r.RightOld && !r.LeftOld && r.Left >= 0 ? -1 : r.Right;
+        return l >= 0 && rt >= 0 ? Math.Min(l, rt) : Math.Max(l, rt);
+    }
     System.Windows.Forms.Timer pulse; int pulseStart;
 
     void DrawIcon()
     {
         bool ring = iRing, mouseSeen = iMouseSeen, mouseStale = iMouseStale, hsOff = iHsOff, stale = iStale;
         bool kbCharging = chargeState == 1, mouseCharging = mouseCharge == 1 || mouseCharge == 2, hsCharging = HsCharging && !HsFull;
+        AirPodsReading apNow = iApTop ? ApFresh() : null;
+        if (apNow != null) hsCharging = apNow.LeftCharging || apNow.RightCharging;
         bool anyCharging = ring ? kbCharging || mouseCharging || hsCharging : mouseSeen && (kbCharging || mouseCharging);
         // A charging cap fades between full and 30% brightness, starting at full, so it never vanishes; about 6 redraws a second.
         int capAlpha = 255;
@@ -2255,7 +2548,8 @@ class Hub : Form
                 {
                     g.SmoothingMode = SmoothingMode.AntiAlias;
                     // Headset over the top, filling left to right; keyboard lower left and mouse lower right, both filling upwards from the bottom.
-                    DrawArcGauge(g, 218f, 1, HsShown, hsCharging, capAlpha, hsOff && hsBattery > 20, reminded[2]);   // off: the last known level, greyed unless it is low (a reminder to charge it)
+                    if (apNow != null) DrawArcGauge(g, 218f, 1, ApLevel(apNow), hsCharging, capAlpha, false);
+                    else DrawArcGauge(g, 218f, 1, HsShown, hsCharging, capAlpha, hsOff && hsBattery > 20, reminded[2]);   // off: the last known level, greyed unless it is low (a reminder to charge it)
                     DrawArcGauge(g, 98f, 1, KbLevel, kbCharging, capAlpha, false, reminded[0]);
                     DrawArcGauge(g, 82f, -1, mouseSeen ? mouseBattery : -1, mouseCharging, capAlpha, mouseStale && mouseCharge == 0 && mouseBattery > 20, reminded[1]);   // asleep: greyed unless low (a reminder to charge it)
                 }
@@ -2600,12 +2894,17 @@ class Hub : Form
         a.NameFromKeyboard = delegate(int i) { return fwNames[i] != null; };
         a.GetAutoStart = delegate { return AutoStart; };
         a.SetAutoStart = delegate(bool on) { AutoStart = on; };
+        a.GetAirPodsOutput = delegate { return cfg.AirPodsOutput; };
+        a.SetAirPodsOutput = delegate(bool on) { Config.SaveSetting(configPath, "airpods_auto_output", on ? "on" : "off"); Reload(); };
+        a.GetAirPodsPause = delegate { return cfg.AirPodsPause; };
+        a.SetAirPodsPause = delegate(bool on) { Config.SaveSetting(configPath, "airpods_auto_pause", on ? "on" : "off"); Reload(); };
         a.SettingsSaved = delegate { Reload(); ruleMode = -2; if (fwVersion >= 2) SendLock(); Tick(); };
         a.History = delegate(int dev, int days)
         {
             BatteryReport r = history.Report(dev, days), all = days > 0 ? history.Report(dev, 0) : r;
-            bool plugged = dev == 0 ? usbPower : dev == 1 ? mouseCharge != 0 : HsCharging;
-            r.PerDay = history.DrainPerDay(dev, plugged); r.Rough = dev == 2; if (dev == 2) r.PerHourOn = history.DrainPerHourOn(2);
+            AirPodsReading apr = airpods.Last;
+            bool plugged = dev == 0 ? usbPower : dev == 1 ? mouseCharge != 0 : dev == 3 ? apr != null && (apr.LeftCharging || apr.RightCharging) : HsCharging;
+            r.PerDay = history.DrainPerDay(dev, plugged); r.Rough = dev >= 2; if (dev >= 2) r.PerHourOn = history.DrainPerHourOn(dev);   // headset and AirPods: used part of the time
             if (all.Lines.Count + all.Charges.Count > 0) { r.Cycles = all.ChargedCycles(); r.CyclesSince = all.Start; }
             return r;
         };
@@ -2628,9 +2927,9 @@ class Hub : Form
     string TimeLeft(int dev, int percent, bool plugged)
     {
         if (plugged) return "On the cable";
-        if (dev == 2)   // the headset is off much of the time, so its time left is in hours of use
+        if (dev >= 2)   // the headset and AirPods are off much of the time, so their time left is in hours of use
         {
-            double perHour = history.DrainPerHourOn(2);
+            double perHour = history.DrainPerHourOn(dev);
             if (perHour <= 0) return "Not enough history yet";
             return "About " + Math.Max(1, Math.Round(percent / perHour)) + " h of use  ·  " + perHour.ToString(perHour < 10 ? "0.#" : "0", System.Globalization.CultureInfo.InvariantCulture) + "% an hour";
         }
@@ -2639,6 +2938,8 @@ class Hub : Form
         double days = percent / perDay;
         return "About " + (days >= 2 ? Math.Round(days) + " days" : Math.Max(1, Math.Round(days * 24)) + " h") + "  ·  " + perDay.ToString(perDay < 10 ? "0.#" : "0", System.Globalization.CultureInfo.InvariantCulture) + "% a day";
     }
+
+    static string ApBud(int pct, bool charging, bool inEar) { return pct < 0 ? "Not reported" : pct + "%  ·  " + (charging ? "charging" : inEar ? "in ear" : "not in ear"); }
 
     static string Ago(DateTime t)
     {
@@ -2742,7 +3043,37 @@ class Hub : Form
                 if (on != DateTime.MinValue) hs.Add("Last on", Ago(on));
             }
         }
-        s.Devices = new DeviceInfo[] { kb, ms, hs };
+        // AirPods connected to this PC stand in the headset's place (see UpdateTray), so the page keeps its three cards.
+        AirPodsReading apLast = apConnected ? airpods.Last : null;
+        if (apLast == null) s.Devices = new DeviceInfo[] { kb, ms, hs };
+        else
+        {
+            bool fresh = ApFresh() != null, inEar = apLast.LeftInEar || apLast.RightInEar, apCh = apLast.LeftCharging || apLast.RightCharging;
+            var ap = new DeviceInfo(); ap.Title = "AirPods"; ap.Sub = AirPodsReading.ModelName(apLast.Model); ap.HistoryId = 3;
+            ap.Percent = ApLevel(apLast); ap.Charging = fresh && apCh; ap.Grey = !fresh;
+            ap.Multi = new int[] { apLast.Left, apLast.Right, apLast.Case };
+            ap.MultiCharging = new bool[] { fresh && apLast.LeftCharging, fresh && apLast.RightCharging, fresh && apLast.CaseCharging };
+            if (fresh && inEar) { ap.State = "In ear"; ap.StateKind = 1; }
+            else if (fresh && apCh) { ap.State = "Charging"; ap.StateKind = 2; }
+            else { ap.State = "Connected"; ap.StateKind = 1; }
+            ap.MultiGrey = new bool[] { apLast.LeftOld, apLast.RightOld, false };
+            ap.Add("Left", apLast.LeftOld ? apLast.Left + "%  ·  " + Ago(apLast.LeftSeen) : ApBud(apLast.Left, apLast.LeftCharging, apLast.LeftInEar));
+            ap.Add("Right", apLast.RightOld ? apLast.Right + "%  ·  " + Ago(apLast.RightSeen) : ApBud(apLast.Right, apLast.RightCharging, apLast.RightInEar));
+            ap.Add("Case", apLast.Case < 0 ? "Not reported yet  ·  open the lid" : apLast.Case + "%" + (apLast.CaseCharging ? "  ·  charging" : "") + "  ·  " + Ago(apLast.CaseSeen));
+            if (ap.Percent >= 0 && !apCh) ap.Add("Time left", TimeLeft(3, ap.Percent, false));
+            ap.Add("Last report", Ago(apLast.Seen));
+            s.Devices = new DeviceInfo[] { kb, ms, ap };
+            s.Pods = ap.Multi;
+            // On the widget and the tray panel the three levels follow the name, where the other devices have their profile.
+            var lv = new List<string>();
+            if (apLast.Left >= 0) lv.Add("L " + apLast.Left); if (apLast.Right >= 0) lv.Add("R " + apLast.Right); if (apLast.Case >= 0) lv.Add("Case " + apLast.Case);
+            ap.Short = string.Join("  ·  ", lv.ToArray());
+            // For the widget's rows: 0 = a level remembered from earlier, 1 = out of the ear, 2 = in the ear, 3 = charging. The case's is "remembered" after an hour.
+            s.PodsState = new int[] {
+                !fresh || apLast.LeftOld ? 0 : apLast.LeftCharging ? 3 : apLast.LeftInEar ? 2 : 1,
+                !fresh || apLast.RightOld ? 0 : apLast.RightCharging ? 3 : apLast.RightInEar ? 2 : 1,
+                (DateTime.Now - apLast.CaseSeen).TotalHours > 1 ? 0 : fresh && apLast.CaseCharging ? 3 : 1 };
+        }
         s.MixGame = mixGame; s.MixChat = mixChat; s.Vol = new int[7]; s.VolMuted = new bool[7]; snPct.CopyTo(s.Vol, 0); snMuted.CopyTo(s.VolMuted, 0); s.Vol[6] = winVol; s.VolMuted[6] = winMuted;
         s.SonarDown = snFailed && headsets.Count > 0; s.Output = outName.Length > 0 ? OutLabel(outName) : "";
         s.OutputFull = outName;

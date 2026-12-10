@@ -1,6 +1,6 @@
 # Switchboard
 
-**Unofficial.** Not made by, affiliated with, or supported by Keychron, Logitech or SteelSeries.
+**Unofficial.** Not made by, affiliated with, or supported by Keychron, Logitech, SteelSeries or Apple.
 
 Switchboard is a small Windows tray app that ties a keyboard, a mouse, a headset and Windows audio together into named **modes**. When a game you've listed starts, the keyboard profile, the mouse's onboard profile, the backlight and the audio output all switch together, and switch back when the game closes. It also shows every battery and your audio levels at a glance: on the tray icon, in a quick panel and in an optional on-screen widget.
 
@@ -10,15 +10,16 @@ Switchboard is a small Windows tray app that ties a keyboard, a mouse, a headset
 
 ## Devices
 
-Switchboard is written for three devices. Each is found automatically.
+Switchboard is written for these devices. Each is found automatically.
 
 | Device | What Switchboard does with it | What it needs |
 |---|---|---|
 | **Keychron K10 HE** keyboard, over the 2.4 GHz receiver or the cable | Switches the HE profile and backlight, locks the Windows key, shows battery and charging, keeps it awake in games | The [custom firmware](#keyboard-firmware) in this repo |
 | **Logitech mouse with onboard profiles** (tested only on a PRO X3 Superstrike) | Switches the onboard profile slot, shows battery, DPI, polling rate and click settings | Slots set up in G HUB, then G HUB closed |
 | **SteelSeries Arctis Nova 7 Gen 2** headset | Shows battery, whether it is on, and the ChatMix dial; shows and sets Sonar's channel levels | SteelSeries GG running, for the Sonar levels only |
+| **Apple AirPods** over Bluetooth (tested only on AirPods Pro 2) | Shows each bud's and the case's battery, charging, and which buds are in an ear; can pause when a bud is taken out and switch the sound to them when they connect | AirPods paired with the PC; nothing else |
 
-The mouse and the headset are optional. The app also runs without the keyboard: it then goes by the game list alone and still sets the mouse. It has been used mostly with all three present, though, and it began as a keyboard-only tool (first released as K10Tray).
+The mouse, the headset and the AirPods are optional. The app also runs without the keyboard: it then goes by the game list alone and still sets the mouse. It has been used mostly with all three present, though, and it began as a keyboard-only tool (first released as K10Tray).
 
 ## What it does
 
@@ -30,7 +31,7 @@ The mouse and the headset are optional. The app also runs without the keyboard: 
 
 **At a glance**
 
-- **The tray icon** shows the active mode's number and the battery levels. With a headset present, the three batteries form a ring in thirds around the number: headset on top, keyboard lower left, mouse lower right. A battery that is charging has a white cap on its gauge that slowly pulses.
+- **The tray icon** shows the active mode's number and the battery levels. With a headset present, the three batteries form a ring in thirds around the number: headset on top (or AirPods, while they are connected), keyboard lower left, mouse lower right. A battery that is charging has a white cap on its gauge that slowly pulses.
 - **A quick panel:** right-click the tray icon for each battery, the modes and an auto-switch toggle. It also shows the audio output device (click it to switch to another) and sliders for the volume levels you choose.
 - **A status widget:** an optional small pane that shows the mode, each device's battery and your audio. It never takes the focus from a game. Choose its rows and their order, a card or ring layout, opacity, whether it stays on top, and whether it snaps to screen and window edges or is locked in place. The Widget page previews it as you change things.
 - **A window for everything else:** double-click the tray icon for a card per device (battery, charging and connection state, roughly how long the charge will last, and what the active profile is set to), the list of games, the modes and the settings.
@@ -54,6 +55,15 @@ The mouse and the headset are optional. The app also runs without the keyboard: 
 - **Locks the Windows key** (and the Win+Tab / Win+E keys) on the profiles you choose.
 - **Keeps the keyboard awake** while a listed game is running.
 
+**AirPods**
+
+- **Read-only, no driver.** AirPods broadcast their state over Bluetooth, and Switchboard listens: each bud's level, the case's, whether each is charging, and whether each is in an ear. Levels come in steps of 10%. Switchboard cannot change noise cancelling or any other AirPods setting; Windows gives ordinary programs no way to.
+- **They take the headset's place while connected.** While a pair is connected to the PC, it stands where the headset does: the top arc of the tray icon, the third card on the Devices page, and the headset's row in the quick panel and the widget. The headset is back when they disconnect.
+- **One ring, three segments.** The card's ring shows the left bud, the right bud and the case, each with its level. A bud shut in the case stops reporting; its last level stays, in grey, with how long ago it was read. The case reports only while a bud sits in it with the lid open; its last level is remembered too.
+- **On the widget** the AirPods' row gives the three levels ("L 90 · R 90 · Case 40"), and the audio side can show an *In ear* row: a dot for each bud, solid green in the ear, a green outline out of it, grey while it is not reporting.
+- **Two options,** on the AirPods' battery page (click their card): *Switch the sound to the AirPods when they connect*, and *Pause when a bud is taken out, resume when it is put back*. Pausing only acts while Windows is playing through the AirPods, and resumes only what it paused. Both are off until you switch them on.
+- **Limits.** The broadcasts carry no name, so Switchboard takes up the pair with a strong signal and follows it; another pair of the same model on your desk could be mistaken for yours. "Connected" is judged by a paired Bluetooth device with "AirPods" in its name. The AirPods broadcast every few seconds, so in-ear changes can take that long to show.
+
 **Mouse notes**
 
 On the PRO X3 Superstrike each slot carries its own click (HITS) settings, DPI and polling rate; Switchboard reads those from the mouse and shows them for every slot that is switched on, under the name the slot was given in G HUB. Set the slots up in G HUB under *Settings → Onboard Mode*, then keep G HUB closed, or at least out of software mode, or it will override the slot. Switchboard says so on the mouse's line while G HUB is running (this reminder can be switched off).
@@ -61,7 +71,7 @@ On the PRO X3 Superstrike each slot carries its own click (HITS) settings, DPI a
 ## Quick start
 
 1. If you have the keyboard, flash the custom firmware first: see [Keyboard firmware](#keyboard-firmware) below and [docs/FLASHING.md](docs/FLASHING.md).
-2. Get the app. A prebuilt `app\Switchboard.exe` is included (SHA-256 in `app\SHA256SUMS`); it's unsigned, so Windows SmartScreen may warn the first time. To build it yourself instead, run `app\build.cmd`. It uses the C# compiler that ships with Windows (.NET Framework 4.x), so nothing needs installing.
+2. Get the app. A prebuilt `app\Switchboard.exe` is included (SHA-256 in `app\SHA256SUMS`); it's unsigned, so Windows SmartScreen may warn the first time. To build it yourself instead, run `app\build.cmd`. It uses the C# compiler that ships with Windows (.NET Framework 4.x) and Windows 10 or 11's own Bluetooth components, so nothing needs installing.
 3. Run `Switchboard.exe`. On first run it creates `config.ini` next to itself; [app/config.example.ini](app/config.example.ini) shows every setting.
 4. Double-click the tray icon to open the window:
    - **Games:** *Add running program* or *Add program...* to link a game to a mode.
@@ -75,7 +85,7 @@ On the PRO X3 Superstrike each slot carries its own click (HITS) settings, DPI a
 
 A mode sets a keyboard profile and, if you want, a mouse slot, the keyboard's backlight and the audio output device. Leave one out of a mode to leave it alone. Switching the keyboard's profile with its Fn keys selects the first mode that uses that profile. The settings are kept in `config.ini`, which can also be edited by hand; modes are in its `[modes]` section, one per line: `Gaming = keyboard 2, mouse 2, light 60, output Speakers (Realtek(R) Audio)`.
 
-Switchboard keeps a `battery-history.csv` next to the exe, which is what the time-left estimate and the history view are worked out from, a `keyboard-lift.csv` with one line per keyboard charge, and a `keyboard-profiles.txt` with what each keyboard profile was set to when it was last active.
+Switchboard keeps a `battery-history.csv` next to the exe, which is what the time-left estimate and the history view are worked out from, a `keyboard-lift.csv` with one line per keyboard charge, a `keyboard-profiles.txt` with what each keyboard profile was set to when it was last active, and an `airpods-last.txt` with the AirPods' last levels.
 
 Run `Switchboard.exe --log` to write `Switchboard.log` next to the exe for troubleshooting.
 
@@ -113,4 +123,4 @@ Before you flash:
 
 GPL-2.0-or-later (see [LICENSE](LICENSE)). The firmware is a modified version of [Keychron's QMK fork](https://github.com/Keychron/qmk_firmware), which is GPL-licensed. The app uses the same license for simplicity.
 
-Keychron and K10 are trademarks of Keychron; Logitech, G HUB and PRO X are trademarks of Logitech; SteelSeries, Arctis and Sonar are trademarks of SteelSeries. They're used here only to say which hardware and software this works with.
+Keychron and K10 are trademarks of Keychron; Logitech, G HUB and PRO X are trademarks of Logitech; SteelSeries, Arctis and Sonar are trademarks of SteelSeries; Apple and AirPods are trademarks of Apple. They're used here only to say which hardware and software this works with.

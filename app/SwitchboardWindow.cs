@@ -710,6 +710,7 @@ class Flyout : Form
         audio.Clear();
         int mask = a.Cfg != null ? a.Cfg().WidgetAudio : 0;
         if (a.Cfg != null) HubStatus.AudioRows(a.Cfg(), s, audio);
+        audio.RemoveAll(delegate(int v) { return v == 31; });   // the AirPods' in-ear row is the widget's; here the pair has its line among the devices
         if ((mask & 128) != 0 && s.Output.Length > 0) audio.Insert(0, 21);
         if (a.Cfg != null && HubStatus.GgNote(a.Cfg(), s)) audio.Add(20);
         syncing = true;
@@ -1047,7 +1048,7 @@ class StatusWidget : Form
         bool known = Known(d);
         if (d.StateKind == 3) return d.State;   // something to put right: said alone, in place of the usual details
         string profile = (cfg.WidgetDetails & 1) != 0 ? d.Short : "";
-        string state = !known || ((cfg.WidgetDetails & 2) != 0 && d.State != "Connected") ? d.State : "";
+        string state = !known || ((cfg.WidgetDetails & 2) != 0 && d.State != "Connected" && d.Multi == null) ? d.State : "";   // AirPods: in the ear or not is the audio side's row
         string left = (cfg.WidgetDetails & 4) != 0 && known && !d.Charging ? TimeLeft(d) : "";
         if (one) return state.Length > 0 ? state : profile.Length > 0 ? profile : left;
         var parts = new List<string>();
@@ -1223,6 +1224,23 @@ class StatusWidget : Form
                 continue;
             }
             if (ch == 19) { Ui.Text(g, "SteelSeries GG is not running", Ui.F9, Ui.Amber, x0, mid - Ui.Measure(g, "X", Ui.F9).Height / 2); continue; }
+            if (ch == 30)   // the AirPods' buds: "L" and "R" with a dot each, starting where the levels' bars start
+            {
+                Ui.Text(g, "In ear", Ui.F9, Color.White, x0, mid - Ui.Measure(g, "In ear", Ui.F9).Height / 2);
+                Color green = Hub.LevelColor(100, false);
+                int dx = right - 40 - 56;
+                for (int k = 0; k < 2; k++)   // solid green in the ear, a green outline out of it, a grey outline while it is not reporting (shut in the case)
+                {
+                    int state = st.PodsState != null && k < st.PodsState.Length ? st.PodsState[k] : 0;
+                    string letter = k == 0 ? "L" : "R"; Size ls = Ui.Measure(g, letter, Ui.F9);
+                    Ui.Text(g, letter, Ui.F9, state == 0 ? Ui.Dim : soft, dx, mid - ls.Height / 2);
+                    var dot = new RectangleF(dx + ls.Width + 5, mid - 4f, 8f, 8f);
+                    if (state == 2) using (var b = new SolidBrush(green)) g.FillEllipse(b, dot);
+                    else using (var pen = new Pen(state == 0 ? Color.FromArgb(96, 100, 112) : green, 1.5f)) g.DrawEllipse(pen, dot.X + 0.75f, dot.Y + 0.75f, 6.5f, 6.5f);
+                    dx += ls.Width + 5 + 8 + 14;
+                }
+                continue;
+            }
             var bar = new Rectangle(right - 40 - 56, mid - 2, 56, 4);
             string name, val; Color nameC = Color.White, valC = soft;
             if (ch == armed && ch >= 0) using (GraphicsPath gp = Ui.RoundRect(new Rectangle(x0 - 6, rowY + 1, AudW + 12, RowH - 2), 4)) using (var b = new SolidBrush(Color.FromArgb(46, 48, 57))) g.FillPath(b, gp);
@@ -1318,6 +1336,9 @@ class DeviceInfo
     public int StateKind;            // 0 = neutral, 1 = good, 2 = charging, 3 = problem
     public int Percent = -1;
     public bool Charging, Grey;      // Grey: an old reading (asleep or off)
+    public int[] Multi;              // a device of several batteries (AirPods: left, right, case), each a percent or -1; null for the rest
+    public bool[] MultiCharging, MultiGrey;   // MultiGrey: a level remembered from earlier, not a current reading
+    public int HistoryId = -1;       // whose battery history the card opens, when that is not the card's own place on the page
     public List<KeyValuePair<string, string>> Lines = new List<KeyValuePair<string, string>>();
     public void Add(string label, string value) { Lines.Add(new KeyValuePair<string, string>(label, value)); }
 }
@@ -1339,6 +1360,7 @@ class HubStatus
         foreach (int bit in c.AudioOrderFor(s.OutputFull))
         {
             if (bit == 0) { if ((s.MixGame >= 0 && s.MixChat >= 0) || s.MixOff) rows.Add(0); continue; }
+            if (bit >= 9) { if (bit == 9 && s.PodsState != null) rows.Add(31); continue; }   // 31: which of the AirPods' buds are in an ear
             int level = bit == 8 ? 6 : bit - 1;
             if (level < s.Vol.Length && s.Vol[level] >= 0) rows.Add(level + 1);
         }
@@ -1351,6 +1373,7 @@ class HubStatus
     public static bool GgNote(Config c, HubStatus s) { return c.NoteGg && ((s.GgDown && c.UsesSonar()) || (s.SonarDown && WantsSonar(c, s))); }
     public bool SonarDown;                                             // Sonar did not answer when last asked: GG is not running
     public int[] Vol = new int[0]; public bool[] VolMuted = new bool[0];   // the levels in Sonar.Names order (Sonar's channels, then Windows' volume): percent (-1 = not known) and muted
+    public int[] Pods, PodsState;                           // AirPods connected to this PC: left, right and case, percent or -1; null when there are none
     public double PulseSeconds = 3;
     public string[] ModeNames = new string[0];
     public DeviceInfo[] Devices = new DeviceInfo[0];
@@ -1382,6 +1405,10 @@ class HubActions
     public Func<int, string> KbDetail, MouseDetail;   // what keyboard profile 1-3 / mouse slot 1-5 is set to, "" when not known
     public Func<int, string> MouseName;                // mouse slot 1-5's name from the mouse, or "Slot N"
     public Action<bool> SetAutoStart;
+    public Func<bool> GetAirPodsPause;          // AirPods: pause when a bud is taken out, resume when it is back
+    public Action<bool> SetAirPodsPause;
+    public Func<bool> GetAirPodsOutput;         // AirPods: make them the output device when they connect
+    public Action<bool> SetAirPodsOutput;
     public Action SettingsSaved;
     public Func<int, int, BatteryReport> History;      // device (0 keyboard, 1 mouse, 2 headset), days back (0 = all of it)
 }
@@ -1432,7 +1459,7 @@ class MainWindow : Form
         // A device's battery history takes the Devices page's place until "Devices" is clicked, above or in the nav.
         history = new HistoryPage(a); history.SetBounds(0, NavH, W, pageH); history.Visible = false; Controls.Add(history);
         history.Back = delegate { history.Visible = false; home.Visible = true; };
-        home.OpenHistory = delegate(int dev) { if (dev < home.DeviceCount) { history.ShowDevice(dev, home.DeviceTitle(dev)); history.Visible = true; home.Visible = false; } };
+        home.OpenHistory = delegate(int dev) { if (dev < home.DeviceCount) { history.ShowDevice(home.HistoryId(dev), home.DeviceTitle(dev)); history.Visible = true; home.Visible = false; } };
         SetStatus(status);
         ShowPage(startPage);
     }
@@ -1546,6 +1573,7 @@ class HomePage : Panel
 
     public int DeviceCount { get { return st.Devices.Length; } }
     public string DeviceTitle(int i) { return st.Devices[i].Title; }
+    public int HistoryId(int i) { return st.Devices[i].HistoryId >= 0 ? st.Devices[i].HistoryId : i; }
 
     public void SetStatus(HubStatus s)
     {
@@ -1611,7 +1639,7 @@ class HomePage : Panel
             {
                 DeviceInfo d = st.Devices[i]; Rectangle c = CardRect(i);
                 using (GraphicsPath gp = Ui.RoundRect(c, 10)) if (i == hoverCard) using (var lit = new SolidBrush(Color.FromArgb(41, 42, 51))) g.FillPath(lit, gp); else g.FillPath(card, gp);
-                DrawRing(g, RingRect(i), d);
+                if (d.Multi != null) DrawRings(g, RingRect(i), d); else DrawRing(g, RingRect(i), d);
                 int tx = c.X + 126;
                 Ui.Text(g, d.Title, Ui.F11b, Color.White, tx, c.Y + 13);
                 Ui.Text(g, d.Sub, Ui.F85, Ui.Dim, tx, c.Y + 37);
@@ -1645,6 +1673,38 @@ class HomePage : Panel
         Ui.Text(g, text, Ui.F14b, known && !d.Grey ? Color.White : Ui.Dim, r.X + (r.Width - sz.Width) / 2 + 1, r.Y + (r.Height - sz.Height) / 2);
     }
 
+    // AirPods: one ring in three segments. The left and right bud up each side, filling from the bottom as a level rises,
+    // and the case along the bottom, filling left to right. Each level is written inside, next to its segment.
+    static readonly Font RingFont = new Font("Segoe UI", 10.5f);   // the three levels inside the AirPods' ring
+    void DrawRings(Graphics g, Rectangle r, DeviceInfo d)
+    {
+        const float Thick = 8f, Span = 104f, Cap = 18f;   // a third of the ring each, less a gap at both ends
+        var arc = new RectangleF(r.X + Thick / 2, r.Y + Thick / 2, r.Width - Thick, r.Height - Thick);
+        float[] start = { 158f, 22f, 142f }; int[] dir = { 1, -1, -1 };   // degrees clockwise from 3 o'clock; +1 fills clockwise
+        int cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2;
+        // Each number sits on the line from the centre to the middle of its segment, all three the same distance out.
+        PointF[] at = { new PointF(cx - 15.6f, cy - 9f), new PointF(cx + 15.6f, cy - 9f), new PointF(cx, cy + 17f) };
+        for (int k = 0; k < 3 && k < d.Multi.Length; k++)
+        {
+            using (var track = new Pen(Ui.Edge, Thick)) g.DrawArc(track, arc, start[k], dir[k] * Span);
+            int pct = d.Multi[k]; bool known = pct >= 0 && pct <= 100, grey = d.Grey || (d.MultiGrey != null && d.MultiGrey[k]);
+            if (known)
+            {
+                float sweep = Math.Max(8f, Span * pct / 100f);
+                using (var pen = new Pen(Hub.LevelColor(pct, grey), Thick)) g.DrawArc(pen, arc, start[k], dir[k] * sweep);
+                if (d.MultiCharging != null && d.MultiCharging[k])
+                    using (var cap = new Pen(Hub.Fade(Color.White, sweep > Span - Cap ? Hub.LevelColor(pct, grey) : Ui.Edge, capAlpha), Thick)) g.DrawArc(cap, arc, start[k] + dir[k] * (Math.Min(sweep, Span - Cap) - 2f), dir[k] * (Cap + 2f));
+            }
+            string text = known ? pct.ToString() : "–";
+            using (var sf = new StringFormat(StringFormat.GenericTypographic)) using (var br = new SolidBrush(known && !grey ? Color.White : Ui.Dim))
+            {
+                sf.Alignment = StringAlignment.Center; sf.LineAlignment = StringAlignment.Center;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+                g.DrawString(text, RingFont, br, at[k], sf);
+            }
+        }
+    }
+
     static void DrawPill(Graphics g, DeviceInfo d, int right, int top)
     {
         Color back = d.StateKind == 1 ? Color.FromArgb(31, 59, 39) : d.StateKind == 2 ? Color.FromArgb(61, 52, 32) : d.StateKind == 3 ? Color.FromArgb(72, 32, 30) : Ui.Hover;
@@ -1672,24 +1732,46 @@ class HistoryPage : Panel
     static readonly int[] RangeDays = { 7, 30, 90, 0 };
     static int range = 1;
     Segmented pick = new Segmented();
+    // The AirPods' page has two settings above its figures: switch the sound to them when they connect, and pause when a bud is taken out.
+    const int OptRow = 36, OptGap = 6, OptH = 2 * OptRow + OptGap + 10, AirPods = 3;
+    ToggleSwitch autoPause = new ToggleSwitch(), autoOutput = new ToggleSwitch();
+    int Shift { get { return dev == AirPods ? OptH : 0; } }
 
     public HistoryPage(HubActions a)
     {
+        autoPause.BackColor = Ui.Card; autoPause.Size = new Size(30, 16); autoPause.Visible = false;
+        autoPause.Click += delegate { if (a.SetAirPodsPause != null) { a.SetAirPodsPause(!autoPause.Checked); autoPause.Checked = a.GetAirPodsPause(); } };
+        Controls.Add(autoPause);
+        autoOutput.BackColor = Ui.Card; autoOutput.Size = new Size(30, 16); autoOutput.Visible = false;
+        autoOutput.Click += delegate { if (a.SetAirPodsOutput != null) { a.SetAirPodsOutput(!autoOutput.Checked); autoOutput.Checked = a.GetAirPodsOutput(); } };
+        Controls.Add(autoOutput);
         this.a = a; BackColor = Ui.Bg; DoubleBuffered = true; AutoScroll = true; Ui.DarkScroll(this);
         pick.RowH = 28; pick.Track = Ui.Card; pick.BackColor = Ui.Bg; pick.SetItems(RangeNames, range);
         pick.Picked += delegate(int i) { range = i; pick.SetItems(RangeNames, range); Reload(); };
         Controls.Add(pick);
     }
 
-    protected override void OnLayout(LayoutEventArgs e) { base.OnLayout(e); pick.SetBounds(Pad + CardW - 252, 10 + AutoScrollPosition.Y, 252, pick.HeightFor()); }
+    protected override void OnLayout(LayoutEventArgs e)
+    {
+        base.OnLayout(e);
+        pick.SetBounds(Pad + CardW - 252, 10 + AutoScrollPosition.Y, 252, pick.HeightFor());
+        autoOutput.Location = new Point(Pad + CardW - 14 - autoOutput.Width, TilesY + (OptRow - autoOutput.Height) / 2 + AutoScrollPosition.Y);
+        autoPause.Location = new Point(Pad + CardW - 14 - autoPause.Width, TilesY + OptRow + OptGap + (OptRow - autoPause.Height) / 2 + AutoScrollPosition.Y);
+    }
 
-    public void ShowDevice(int dev, string title) { this.dev = dev; this.title = title; AutoScrollPosition = new Point(0, 0); pick.SetItems(RangeNames, range); Reload(); }
+    public void ShowDevice(int dev, string title)
+    {
+        this.dev = dev; this.title = title;
+        autoPause.Visible = dev == AirPods && a.GetAirPodsPause != null; if (autoPause.Visible) autoPause.Checked = a.GetAirPodsPause();
+        autoOutput.Visible = dev == AirPods && a.GetAirPodsOutput != null; if (autoOutput.Visible) autoOutput.Checked = a.GetAirPodsOutput();
+        AutoScrollPosition = new Point(0, 0); pick.SetItems(RangeNames, range); PerformLayout(); Reload();
+    }
 
     public void Reload()
     {
         if (a.History != null) r = a.History(dev, RangeDays[range]);
         int rows = Math.Min(MaxRows, r.Charges.Count) + (r.Charges.Count > MaxRows ? 1 : 0);
-        AutoScrollMinSize = new Size(0, ListY + 34 + Math.Max(1, rows) * RowH + (r.Rough ? 44 : 26) + Pad);
+        AutoScrollMinSize = new Size(0, Shift + ListY + 34 + Math.Max(1, rows) * RowH + (r.Rough ? 44 : 26) + Pad);
         Invalidate();
     }
 
@@ -1725,11 +1807,22 @@ class HistoryPage : Panel
         int cw = CardW;
 
         // Back link and title
-        string back = "‹  Devices";
+        string back = "‹  Back";
         Size bs = Ui.Measure(g, back, Ui.F9);
         backRect = new Rectangle(Pad - 4, 14, bs.Width + 8, 24);
         Ui.Text(g, back, Ui.F9, backHover ? Color.White : Ui.Dim, Pad, 18);
         Ui.Text(g, title + " battery", Ui.F11b, Color.White, backRect.Right + 14, 15);
+        if (Shift > 0)
+        {
+            string[] labels = { "Switch the sound to the AirPods when they connect", "Pause when a bud is taken out, resume when it is put back" };
+            for (int i = 0; i < labels.Length; i++)
+            {
+                var opt = new Rectangle(Pad, TilesY + i * (OptRow + OptGap), cw, OptRow);
+                using (var card = new SolidBrush(Ui.Card)) using (GraphicsPath gp = Ui.RoundRect(opt, 8)) g.FillPath(card, gp);
+                Ui.Text(g, labels[i], Ui.F9, Color.White, opt.X + 14, opt.Y + (opt.Height - Ui.Measure(g, labels[i], Ui.F9).Height) / 2);
+            }
+            g.TranslateTransform(0, Shift);   // everything below sits lower by the height of that row
+        }
 
         // Figures
         BatteryReport.Charge last = r.Charges.Count > 0 ? r.Charges[r.Charges.Count - 1] : null;
@@ -1880,7 +1973,7 @@ class HistoryPage : Panel
         if (r.Charges.Count > MaxRows) { Ui.Text(g, "and " + (r.Charges.Count - MaxRows) + " earlier", Ui.F9, Ui.Dim, Pad, y); y += RowH; }
         y += 6;
         Ui.Text(g, "\"To\" is the level a quarter of an hour after unplugging, once the reading has settled.", Ui.F85, Ui.Dim, Pad, y);
-        if (r.Rough) Ui.Text(g, "The headset reports only while it is on, so its figures are rough. \"?\": not switched on since.", Ui.F85, Ui.Dim, Pad, y + 18);
+        if (r.Rough) Ui.Text(g, dev == AirPods ? "AirPods report in steps of 10%, and only while near this PC, so these figures are rough." : "The headset reports only while it is on, so its figures are rough. \"?\": not switched on since.", Ui.F85, Ui.Dim, Pad, y + 18);
     }
 }
 
@@ -2141,8 +2234,8 @@ class SettingsPage : Panel
         KeyValuePair<int, List<int>> own; bool has = audBy.TryGetValue(dev, out own);
         var set = new Config(); set.WidgetAudio = has ? own.Key : audMask; set.WidgetAudioOrder = has ? own.Value : audOrder;
         List<int> order = set.AudioOrder();
-        foreach (int b in new int[] { 0, 8, 2, 3, 1, 4, 5, 6 }) if (!order.Contains(b)) order.Add(b);   // what is off follows what is on
-        string[] names = { "ChatMix dial", "Sonar: Master", "Sonar: Game", "Sonar: Chat", "Sonar: Mic", "Sonar: Media", "Sonar: Aux", "", "Windows volume" };
+        foreach (int b in new int[] { 0, 8, 2, 3, 1, 4, 5, 6, 9 }) if (!order.Contains(b)) order.Add(b);   // what is off follows what is on
+        string[] names = { "ChatMix dial", "Sonar: Master", "Sonar: Game", "Sonar: Chat", "Sonar: Mic", "Sonar: Media", "Sonar: Aux", "", "Windows volume", "AirPods: in ear" };
         audList.Items.Clear();
         audList.Add(7, "Output device's name", audOutput, true);
         foreach (int b in order) if ((audAbsent >> b & 1) == 0 || (set.WidgetAudio >> b & 1) != 0) audList.Add(b, names[b], (set.WidgetAudio >> b & 1) != 0, false);
@@ -2190,7 +2283,7 @@ class SettingsPage : Panel
         devList = new OrderList(); devList.Add(-1, "Mode line", c.WidgetMode, true);
         string[] devNames = { "Keyboard", "Mouse", "Headset" };
         List<int> devOrder = c.DeviceOrder();
-        for (int i = 0; i < 3; i++) if (!devOrder.Contains(i)) devOrder.Add(i);   // what is off follows what is on
+        for (int i = 0; i < devNames.Length; i++) if (!devOrder.Contains(i)) devOrder.Add(i);   // what is off follows what is on
         foreach (int i in devOrder) devList.Add(i, devNames[i], (c.WidgetDevices >> i & 1) != 0, false);
         // The audio side: one list for output devices in general, and a list of its own for any device that should differ.
         audMask = c.WidgetAudio & ~128; audOutput = (c.WidgetAudio & 128) != 0; audOrder = new List<int>(c.WidgetAudioOrder);
@@ -2202,6 +2295,8 @@ class SettingsPage : Panel
         audAbsent = 0;
         if (!there.Exists(delegate(KeyValuePair<string, string> d) { return d.Value.StartsWith("SteelSeries Sonar - Media"); })) audAbsent |= 1 << 5;
         if (!there.Exists(delegate(KeyValuePair<string, string> d) { return d.Value.StartsWith("SteelSeries Sonar - Aux"); })) audAbsent |= 1 << 6;
+        // And the AirPods' in-ear row is only offered on a PC that has a pair among its Bluetooth devices.
+        if (!BtPaired.AirPodsPaired()) audAbsent |= 1 << 9;
         audForNames.Clear(); audForNames.Add("");
         foreach (KeyValuePair<string, string> d in there) if (!audForNames.Contains(d.Value) && (!c.IsHidden(d.Value) || audBy.ContainsKey(d.Value))) audForNames.Add(d.Value);
         foreach (string known in audBy.Keys) if (!audForNames.Exists(delegate(string n) { return Config.SameOut(n, known); })) audForNames.Add(known);
@@ -2209,7 +2304,7 @@ class SettingsPage : Panel
         foreach (string n in audForNames) audFor.Items.Add(n.Length == 0 ? "All other devices" : OutNameSaved(n, c));
         audList = new OrderList(); audList.Tag = audFor.Tag = "nosnap";
         int inUseBits = audMask; foreach (KeyValuePair<int, List<int>> own in audBy.Values) inUseBits |= own.Key;
-        int lines = 9; for (int b = 5; b <= 6; b++) if ((audAbsent >> b & 1) != 0 && (inUseBits >> b & 1) == 0) lines--;
+        int lines = 10; foreach (int b in new int[] { 5, 6, 9 }) if ((audAbsent >> b & 1) != 0 && (inUseBits >> b & 1) == 0) lines--;
         for (int i = 0; i < lines; i++) audList.Add(i, "", false, false);   // as many lines as it can come to; LoadAudio fills them
         audList.Changed += delegate { StoreAudio(); };
 
